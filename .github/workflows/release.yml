@@ -1,0 +1,77 @@
+name: Release
+
+# Builds a universal Ice.app, signs it with the Developer ID certificate,
+# notarizes and staples it (scripts/release.sh), and uploads the zip as an
+# artifact. Pushing a tag like v0.11.12-macos27 also publishes a GitHub Release.
+#
+# Secrets (the same ones as belizariogr/agentwatcher):
+#   MACOS_P12_BASE64, MACOS_P12_PASSWORD, MACOS_NOTARY_APPLE_ID,
+#   MACOS_NOTARY_PASSWORD, and optionally MACOS_TEAM_ID, MACOS_CODESIGN_IDENTITY.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      notarize:
+        description: Notarize the app
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # publish the release on a tag push
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest stable Xcode
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Build
+        run: ./scripts/release.sh build
+
+      - name: Sign
+        env:
+          MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+        run: |
+          [[ -n "$MACOS_P12_BASE64" ]] || { echo "::error::Secret MACOS_P12_BASE64 is missing"; exit 1; }
+          ./scripts/release.sh sign
+
+      - name: Notarize and staple
+        if: github.event_name != 'workflow_dispatch' || inputs.notarize
+        env:
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+        run: ./scripts/release.sh notarize
+
+      - name: Package without notarization
+        if: github.event_name == 'workflow_dispatch' && !inputs.notarize
+        run: ditto -c -k --keepParent build/Ice.app build/Ice-unnotarized.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice
+          path: build/Ice-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/Ice-*.zip --title "$GITHUB_REF_NAME" --generate-notes

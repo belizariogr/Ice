@@ -24,7 +24,18 @@ final class ControlItem {
     /// Possible lengths for control items.
     enum Lengths {
         static let standard: CGFloat = NSStatusItem.variableLength
-        static let expanded: CGFloat = 10_000
+
+        /// The length of a control item that is hiding its section.
+        @MainActor
+        static var expanded: CGFloat {
+            if HostedMenuBar.isActive {
+                // The system drops items that are too long, instead of pushing
+                // the items to their left off the screen.
+                HostedMenuBar.maximumItemLength
+            } else {
+                10_000
+            }
+        }
     }
 
     /// The control item's hiding state (`@Published`).
@@ -36,6 +47,18 @@ final class ControlItem {
     /// The frame of the control item's window (`@Published`).
     @Published private(set) var windowFrame: CGRect?
 
+    /// A Boolean value that indicates whether the control item's section is
+    /// temporarily shown, regardless of its hiding state (`@Published`).
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBar`` for more information.
+    @Published var isForcedShown = false
+
+    /// The hiding state that is currently applied to the status item.
+    var effectiveState: HidingState {
+        isForcedShown ? .showItems : state
+    }
+
     /// The shared app state.
     private weak var appState: AppState?
 
@@ -44,6 +67,17 @@ final class ControlItem {
 
     /// A horizontal constraint for the control item's content view.
     private let constraint: NSLayoutConstraint?
+
+    /// An additional status item that sits directly to the left of a section
+    /// divider, and is expanded alongside it to push the items in its section
+    /// off the screen.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBar`` for more information.
+    private let spacer: NSStatusItem?
+
+    /// A horizontal constraint for the spacer's content view.
+    private let spacerConstraint: NSLayoutConstraint?
 
     /// The control item's identifier.
     private let identifier: Identifier
@@ -63,10 +97,19 @@ final class ControlItem {
 
     /// The identifier of the control item's window.
     var windowID: CGWindowID? {
+        if HostedMenuBar.isActive {
+            let info = MenuBarItemInfo(namespace: .ice, title: identifier.rawValue)
+            return HostedMenuBarRegistry.shared.record(for: info)?.windowID
+        }
         guard let window else {
             return nil
         }
-        return CGWindowID(window.windowNumber)
+        return CGWindowID(exactly: window.windowNumber)
+    }
+
+    /// The autosave name of the control item's spacer.
+    var spacerAutosaveName: String {
+        identifier.rawValue + HostedMenuBarRegistry.spacerTitleSuffix
     }
 
     /// A Boolean value that indicates whether the control item serves as
@@ -100,6 +143,9 @@ final class ControlItem {
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: 0)
         self.statusItem.autosaveName = autosaveName
+        // Used to identify the item through the Accessibility API on systems
+        // where menu bar items are hosted by the system.
+        self.statusItem.button?.setAccessibilityIdentifier(autosaveName)
         self.identifier = identifier
         self.appState = appState
 
@@ -111,18 +157,37 @@ final class ControlItem {
         // we need the control item to always be present to act as a delimiter. The new solution
         // is to remove the constraint that prevents status items from having a length of zero,
         // then resize the content view. FIXME: Find a replacement for this.
-        if
-            let button = statusItem.button,
-            let constraints = button.window?.contentView?.constraintsAffectingLayout(for: .horizontal),
-            let constraint = constraints.first(where: Predicates.controlItemConstraint(button: button))
-        {
-            assert(constraints.filter(Predicates.controlItemConstraint(button: button)).count == 1)
-            self.constraint = constraint
+        self.constraint = Self.findWidthConstraint(for: statusItem)
+
+        // Create the spacer immediately after the control item, so that new
+        // installations start out with the spacer directly to its left.
+        if HostedMenuBar.isActive && identifier != .iceIcon {
+            let spacer = NSStatusBar.system.statusItem(withLength: 0)
+            spacer.autosaveName = identifier.rawValue + HostedMenuBarRegistry.spacerTitleSuffix
+            spacer.button?.setAccessibilityIdentifier(spacer.autosaveName as String)
+            spacer.button?.cell?.isEnabled = false
+            self.spacer = spacer
+            self.spacerConstraint = Self.findWidthConstraint(for: spacer)
         } else {
-            self.constraint = nil
+            self.spacer = nil
+            self.spacerConstraint = nil
         }
 
         configureStatusItem()
+    }
+
+    /// Returns the constraint that prevents the given status item from having a
+    /// length of zero.
+    private static func findWidthConstraint(for statusItem: NSStatusItem) -> NSLayoutConstraint? {
+        guard
+            let button = statusItem.button,
+            let constraints = button.window?.contentView?.constraintsAffectingLayout(for: .horizontal),
+            let constraint = constraints.first(where: Predicates.controlItemConstraint(button: button))
+        else {
+            return nil
+        }
+        assert(constraints.filter(Predicates.controlItemConstraint(button: button)).count == 1)
+        return constraint
     }
 
     /// Removes the status item without clearing its stored position.
@@ -133,26 +198,31 @@ final class ControlItem {
         let cached = StatusItemDefaults[.preferredPosition, autosaveName]
         NSStatusBar.system.removeStatusItem(statusItem)
         StatusItemDefaults[.preferredPosition, autosaveName] = cached
+        if let spacer {
+            NSStatusBar.system.removeStatusItem(spacer)
+        }
     }
 
     /// Configures the internal observers for the control item.
     private func configureCancellables() {
         var c = Set<AnyCancellable>()
 
-        $state
-            .sink { [weak self] state in
-                self?.updateStatusItem(with: state)
+        Publishers.CombineLatest($state, $isForcedShown)
+            .sink { [weak self] (state, isForcedShown) in
+                self?.updateStatusItem(with: isForcedShown ? .showItems : state)
             }
             .store(in: &c)
 
-        Publishers.CombineLatest($isVisible, $state)
-            .sink { [weak self] (isVisible, state) in
+        Publishers.CombineLatest3($isVisible, $state, $isForcedShown)
+            .sink { [weak self] (isVisible, state, isForcedShown) in
                 guard
                     let self,
                     let section
                 else {
                     return
                 }
+                let state: HidingState = isForcedShown ? .showItems : state
+                updateSpacer(for: state)
                 if isVisible {
                     statusItem.length = switch section.name {
                     case .visible: Lengths.standard
@@ -185,8 +255,17 @@ final class ControlItem {
         statusItem.publisher(for: \.isVisible)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isVisible in
+                guard let self else {
+                    return
+                }
+
+                // The spacer is only needed while the control item is in the menu bar.
+                if let spacer, spacer.isVisible != isVisible {
+                    spacer.isVisible = isVisible
+                    updateSpacer(for: effectiveState)
+                }
+
                 guard
-                    let self,
                     let appState,
                     let section
                 else {
@@ -225,6 +304,20 @@ final class ControlItem {
                 windowFrame = frame
             }
             .store(in: &c)
+
+        if HostedMenuBar.isActive {
+            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self else {
+                        return
+                    }
+                    // The maximum length of the expanded items depends on the
+                    // width of the screen.
+                    reapplyLengths()
+                }
+                .store(in: &c)
+        }
 
         if let appState {
             appState.settingsManager.generalSettingsManager.$showIceIcon
@@ -546,6 +639,8 @@ final class ControlItem {
             return
         }
         statusItem.isVisible = true
+        spacer?.isVisible = true
+        updateSpacer(for: effectiveState)
     }
 
     /// Removes the control item from the menu bar.
@@ -559,6 +654,67 @@ final class ControlItem {
         let cached = StatusItemDefaults[.preferredPosition, autosaveName]
         statusItem.isVisible = false
         StatusItemDefaults[.preferredPosition, autosaveName] = cached
+        spacer?.isVisible = false
+    }
+}
+
+// MARK: - Hosted Menu Bar Support
+
+extension ControlItem {
+    /// A Boolean value that indicates whether the control item has a spacer
+    /// that is currently in the menu bar.
+    var hasActiveSpacer: Bool {
+        spacer?.isVisible == true
+    }
+
+    /// Updates the length of the spacer for the given hiding state.
+    private func updateSpacer(for state: HidingState) {
+        guard
+            let spacer,
+            spacer.isVisible
+        else {
+            return
+        }
+        if state == .hideItems && isAddedToMenuBar {
+            spacerConstraint?.isActive = true
+            spacer.length = HostedMenuBar.maximumItemLength
+        } else {
+            spacer.length = 0
+            spacerConstraint?.isActive = false
+            if let window = spacer.button?.window {
+                var size = window.frame.size
+                size.width = 1
+                window.setContentSize(size)
+            }
+        }
+    }
+
+    /// Reapplies the lengths of the control item and its spacer.
+    func reapplyLengths() {
+        // Setting the published property triggers the observer that applies
+        // the lengths, even if the value doesn't change.
+        let isVisible = isVisible
+        self.isVisible = isVisible
+    }
+
+    /// Temporarily gives the spacer a width that can be dragged with the mouse.
+    ///
+    /// - Parameter isGrabbable: A Boolean value that indicates whether the spacer
+    ///   should be given a grabbable width. Passing `false` restores the spacer's
+    ///   length for the current hiding state.
+    func setSpacerGrabbable(_ isGrabbable: Bool) {
+        guard
+            let spacer,
+            spacer.isVisible
+        else {
+            return
+        }
+        if isGrabbable {
+            spacerConstraint?.isActive = true
+            spacer.length = 24
+        } else {
+            updateSpacer(for: effectiveState)
+        }
     }
 }
 

@@ -34,6 +34,15 @@ final class MenuBarManager: ObservableObject {
     /// The managed sections in the menu bar.
     private(set) var sections = [MenuBarSection]()
 
+    /// The reasons that all sections are currently forced to be shown.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBar`` for more information.
+    private var forcedShowReasons = Set<HostedForcedShowReason>()
+
+    /// The last time that the forced shown state of the sections changed.
+    private var lastForcedShowChangeDate = Date.distantPast
+
     /// The panel that contains the Ice Bar interface.
     let iceBarPanel: IceBarPanel
 
@@ -147,6 +156,25 @@ final class MenuBarManager: ObservableObject {
                 self?.updateAverageColorInfo()
             }
             .store(in: &c)
+
+        // On systems where menu bar items are hosted by the system, apps whose
+        // items are all hidden can't be told apart from apps without items, so
+        // look for new items whenever a section is shown.
+        if HostedMenuBar.isActive {
+            Publishers.MergeMany(sections.map { $0.controlItem.$state })
+                .filter { $0 == .showItems }
+                .debounce(for: 0.6, scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let appState = self?.appState else {
+                        return
+                    }
+                    Task {
+                        await HostedMenuBarRegistry.shared.refreshInBackground(full: true)
+                        await appState.itemManager.cacheItemsIfNeeded()
+                    }
+                }
+                .store(in: &c)
+        }
 
         // Hide application menus when a section is shown (if applicable).
         Publishers.MergeMany(sections.map { $0.controlItem.$state })
@@ -411,6 +439,79 @@ struct MenuBarAverageColorInfo: Hashable {
 
     var color: CGColor
     var source: Source
+}
+
+// MARK: - Hosted Menu Bar Support
+
+/// Reasons that all menu bar sections can be forced to be shown on systems where
+/// menu bar items are hosted by the system.
+///
+/// On these systems, items that are hidden are not laid out at all, so they can't
+/// be discovered, captured, moved, or clicked. Ice temporarily shows all sections
+/// whenever it needs to do one of these things.
+enum HostedForcedShowReason: Hashable {
+    /// The menu bar layout settings pane is visible.
+    case layoutSettings
+    /// Ice is surveying the items in the menu bar.
+    case survey
+    /// Ice is arranging items in the menu bar.
+    case arrangingItems
+    /// An item is temporarily shown so that it can be interacted with.
+    case temporarilyShownItem
+}
+
+extension MenuBarManager {
+    /// A Boolean value that indicates whether all sections are currently forced
+    /// to be shown.
+    var isForcingSectionsShown: Bool {
+        !forcedShowReasons.isEmpty
+    }
+
+    /// Returns a Boolean value that indicates whether the sections are forced to
+    /// be shown for the given reason.
+    func isForcingSectionsShown(for reason: HostedForcedShowReason) -> Bool {
+        forcedShowReasons.contains(reason)
+    }
+
+    /// Adds or removes a reason for forcing all sections to be shown.
+    func setSectionsForcedShown(_ shown: Bool, reason: HostedForcedShowReason) {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        let wasForced = isForcingSectionsShown
+        if shown {
+            forcedShowReasons.insert(reason)
+        } else {
+            forcedShowReasons.remove(reason)
+        }
+        let isForced = isForcingSectionsShown
+        guard wasForced != isForced else {
+            return
+        }
+        lastForcedShowChangeDate = .now
+        for section in sections {
+            section.controlItem.isForcedShown = isForced
+        }
+    }
+
+    /// Forces all sections to be shown for the given reason, and waits for the
+    /// system to lay out the items.
+    ///
+    /// - Parameters:
+    ///   - reason: The reason for showing the sections.
+    ///   - discoverHiddenItems: A Boolean value that indicates whether to query
+    ///     every app for items, including apps whose items were all hidden.
+    func forceSectionsShownAndWait(reason: HostedForcedShowReason, discoverHiddenItems: Bool = false) async {
+        setSectionsForcedShown(true, reason: reason)
+        let elapsed = Date.now.timeIntervalSince(lastForcedShowChangeDate)
+        // Discovering hidden items requires every item to be laid out, so
+        // allow more time for the system to finish.
+        let settleTime: TimeInterval = discoverHiddenItems ? 0.8 : 0.45
+        if elapsed < settleTime {
+            try? await Task.sleep(for: .seconds(settleTime - elapsed))
+        }
+        await HostedMenuBarRegistry.shared.refreshInBackground(full: discoverHiddenItems)
+    }
 }
 
 // MARK: - Logger

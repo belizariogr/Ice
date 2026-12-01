@@ -105,8 +105,40 @@ struct WindowInfo {
         self.isBackedByVideoMemory = info[kCGWindowBackingLocationVideoMemory] as? Bool ?? false
     }
 
+    /// Creates a window that represents a menu bar item hosted by the system.
+    ///
+    /// - Note: See ``HostedMenuBar`` for more information.
+    init(
+        hostedWindowID windowID: CGWindowID,
+        frame: CGRect,
+        title: String?,
+        ownerPID: pid_t,
+        ownerName: String?,
+        isOnScreen: Bool
+    ) {
+        self.windowID = windowID
+        self.frame = frame
+        self.title = title
+        self.layer = Int(kCGStatusWindowLevel)
+        self.alpha = 1
+        self.ownerPID = ownerPID
+        self.ownerName = ownerName
+        self.sharingState = .readOnly
+        self.backingStoreType = .backingStoreBuffered
+        self.memoryUsage = Measurement(value: 0, unit: .bytes)
+        self.isOnScreen = isOnScreen
+        self.isBackedByVideoMemory = false
+    }
+
     /// Creates a window with the given window identifier.
     init?(windowID: CGWindowID) {
+        if HostedMenuBar.isSyntheticWindowID(windowID) {
+            guard let record = HostedMenuBarRegistry.shared.record(for: windowID) else {
+                return nil
+            }
+            self = record.windowInfo
+            return
+        }
         var pointer = UnsafeRawPointer(bitPattern: Int(windowID))
         guard
             let array = CFArrayCreate(kCFAllocatorDefault, &pointer, 1, nil),

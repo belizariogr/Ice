@@ -18,6 +18,29 @@ struct MenuBarLayoutSettingsPane: View {
                 header
                 layoutBars
             }
+            .onAppear {
+                showAllSectionsIfNeeded()
+            }
+            .onDisappear {
+                appState.menuBarManager.setSectionsForcedShown(false, reason: .layoutSettings)
+            }
+        }
+    }
+
+    /// On systems where menu bar items are hosted by the system, hidden items
+    /// are not laid out, so they can't be captured or moved. Show all sections
+    /// while the layout is being edited.
+    private func showAllSectionsIfNeeded() {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        Task {
+            await appState.menuBarManager.forceSectionsShownAndWait(reason: .layoutSettings, discoverHiddenItems: true)
+            await appState.itemManager.arrangeHostedControlItems()
+            await appState.itemManager.cacheItemsIfNeeded()
+            if ScreenCapture.cachedCheckPermissions() {
+                await appState.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
+            }
         }
     }
 

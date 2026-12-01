@@ -56,6 +56,9 @@ extension Bridging {
     /// - Returns: The frame -- specified in screen coordinates -- of the window associated
     ///   with `windowID`, or `nil` if the operation failed.
     static func getWindowFrame(for windowID: CGWindowID) -> CGRect? {
+        if HostedMenuBar.isSyntheticWindowID(windowID) {
+            return HostedMenuBarRegistry.shared.frame(for: windowID)
+        }
         var rect = CGRect.zero
         let result = CGSGetScreenRectForWindow(CGSMainConnectionID(), windowID, &rect)
         guard result == .success else {
@@ -176,6 +179,13 @@ extension Bridging {
     ///
     /// - Parameter option: Options that filter the returned list.
     static func getWindowList(option: WindowListOption = []) -> [CGWindowID] {
+        if HostedMenuBar.isActive, option.contains(.menuBarItems) {
+            // Menu bar items are not backed by windows on this system. Return the
+            // synthetic identifiers of the items that are currently laid out.
+            let registry = HostedMenuBarRegistry.shared
+            registry.refreshIfNeeded()
+            return registry.laidOutWindowIDs()
+        }
         let list = if option.contains(.menuBarItems) {
             if option.contains(.onScreen) {
                 getOnScreenMenuBarWindowList()
@@ -233,7 +243,10 @@ extension Bridging {
     ///
     /// - Parameter windowID: An identifier for a window.
     static func isWindowOnActiveSpace(_ windowID: CGWindowID) -> Bool {
-        getSpaceList(for: windowID, option: .allSpaces).contains(activeSpaceID)
+        if HostedMenuBar.isSyntheticWindowID(windowID) {
+            return true
+        }
+        return getSpaceList(for: windowID, option: .allSpaces).contains(activeSpaceID)
     }
 
     /// Returns a Boolean value that indicates whether the space with the given

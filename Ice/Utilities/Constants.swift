@@ -31,4 +31,7 @@ enum Constants {
 
     /// The title for the permissions window.
     static let permissionsWindowTitle = "Permissions"
+
+    /// The display name of the app.
+    static let displayName = "Ice"
 }

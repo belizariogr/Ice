@@ -112,6 +112,20 @@ final class MenuBarItemManager: ObservableObject {
     /// A timer that determines when to rehide the temporarily shown items.
     private var tempShownItemsTimer: Timer?
 
+    /// The items of each section the last time the section was laid out in the
+    /// menu bar.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBar`` for more information.
+    private var hostedRememberedItems = [MenuBarSection.Name: [MenuBarItem]]()
+
+    /// The task that rehides the sections after an item was temporarily shown.
+    private var hostedTempShowTask: Task<Void, Never>?
+
+    /// A Boolean value that indicates whether the hosted control items are
+    /// currently being arranged.
+    private var isArrangingHostedControlItems = false
+
     /// The last time a menu bar item was moved.
     private var lastItemMoveStartDate: Date?
 
@@ -323,6 +337,11 @@ extension MenuBarItemManager {
                 logSkippingCache(reason: "an item was recently moved")
                 return
             }
+        }
+
+        if HostedMenuBar.isActive {
+            await cacheHostedItems()
+            return
         }
 
         let itemWindowIDs = Bridging.getWindowList(option: [.menuBarItems, .activeSpace])
@@ -1073,6 +1092,10 @@ extension MenuBarItemManager {
     ///   - item: A menu bar item to move.
     ///   - destination: A destination to move the menu bar item.
     func move(item: MenuBarItem, to destination: MoveDestination) async throws {
+        if HostedMenuBar.isActive {
+            try await hostedMove(item: item, to: destination)
+            return
+        }
         if try itemHasCorrectPosition(item: item, for: destination) {
             Logger.itemManager.debug("\(item.logString) is already in the correct position")
             return
@@ -1142,6 +1165,11 @@ extension MenuBarItemManager {
     ///   - destination: A destination to move the menu bar item.
     ///   - timeout: Amount of time to wait before throwing an error.
     func slowMove(item: MenuBarItem, to destination: MoveDestination, timeout: Duration = .seconds(1)) async throws {
+        if HostedMenuBar.isActive {
+            // Hosted moves are verified before returning.
+            try await hostedMove(item: item, to: destination)
+            return
+        }
         itemMoveCount += 1
         defer {
             itemMoveCount -= 1
@@ -1168,6 +1196,10 @@ extension MenuBarItemManager {
 extension MenuBarItemManager {
     /// Clicks the given menu bar item with the given mouse button.
     func click(item: MenuBarItem, with mouseButton: CGMouseButton) async throws {
+        if HostedMenuBar.isActive {
+            try await hostedClick(item: item, with: mouseButton)
+            return
+        }
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw EventError(code: .invalidEventSource, item: item)
         }
@@ -1298,6 +1330,10 @@ extension MenuBarItemManager {
     ///     clicked once movement is finished.
     ///   - mouseButton: The mouse button of the click.
     func tempShowItem(_ item: MenuBarItem, clickWhenFinished: Bool, mouseButton: CGMouseButton) {
+        if HostedMenuBar.isActive {
+            hostedTempShowItem(item, clickWhenFinished: clickWhenFinished, mouseButton: mouseButton)
+            return
+        }
         if
             let latest = MenuBarItem(windowID: item.windowID),
             latest.isOnScreen
@@ -1473,6 +1509,10 @@ extension MenuBarItemManager {
     ///   - alwaysHiddenControlItem: A menu bar item that represents the control item
     ///     for the always-hidden section.
     func enforceControlItemOrder(hiddenControlItem: MenuBarItem, alwaysHiddenControlItem: MenuBarItem) async throws {
+        if HostedMenuBar.isActive {
+            await arrangeHostedControlItems()
+            return
+        }
         guard !isMouseButtonDown else {
             Logger.itemManager.debug("Mouse button is down, so will not enforce control item order")
             return
@@ -1484,6 +1524,554 @@ extension MenuBarItemManager {
         if hiddenControlItem.frame.maxX <= alwaysHiddenControlItem.frame.minX {
             Logger.itemManager.info("Arranging menu bar items")
             try await slowMove(item: alwaysHiddenControlItem, to: .leftOfItem(hiddenControlItem))
+        }
+    }
+}
+
+// MARK: - Hosted Menu Bar Support
+
+extension MenuBarItemManager {
+    /// Caches the current menu bar items on systems where menu bar items are
+    /// hosted by the system.
+    ///
+    /// Only the items that are currently laid out in the menu bar can be
+    /// discovered, so the items of sections that are currently hidden are
+    /// taken from the last time those sections were shown.
+    private func cacheHostedItems() async {
+        guard let appState else {
+            return
+        }
+
+        let menuBarManager = appState.menuBarManager
+        await HostedMenuBarRegistry.shared.refreshInBackground()
+
+        let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
+
+        // A control item that hides its section is either expanded, or dropped
+        // from the menu bar by the system if it doesn't fit. A section is only
+        // laid out if its control item is in the menu bar and not expanded.
+        let hiddenControlItem = items.first { $0.info == .hiddenControlItem }
+        let isAlwaysHiddenSectionEnabled = menuBarManager.section(withName: .alwaysHidden)?.isEnabled == true
+        let alwaysHiddenControlItem: MenuBarItem? = if isAlwaysHiddenSectionEnabled {
+            items.first { $0.info == .alwaysHiddenControlItem }
+        } else {
+            nil
+        }
+
+        let collapsedThreshold: CGFloat = 100
+        let isHiddenSectionLaidOut = hiddenControlItem.map { $0.frame.width < collapsedThreshold } ?? false
+        let isAlwaysHiddenSectionLaidOut = alwaysHiddenControlItem.map { $0.frame.width < collapsedThreshold } ?? false
+
+        var cache = ItemCache()
+        var seenInfos = Set<MenuBarItemInfo>()
+
+        // Compare midpoints, as items with a length of zero are reported with a
+        // small width that overlaps their neighbors.
+        for item in items where item.info != .hiddenControlItem && item.info != .alwaysHiddenControlItem {
+            seenInfos.insert(item.info)
+            guard let hiddenControlItem else {
+                // Only the visible section is laid out.
+                cache[.visible].append(item)
+                continue
+            }
+            if item.frame.midX > hiddenControlItem.frame.midX {
+                cache[.visible].append(item)
+            } else if
+                let alwaysHiddenControlItem,
+                item.frame.midX < alwaysHiddenControlItem.frame.midX
+            {
+                cache[.alwaysHidden].append(item)
+            } else {
+                cache[.hidden].append(item)
+            }
+        }
+
+        let runningPIDs = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
+
+        func rememberedItems(for section: MenuBarSection.Name) -> [MenuBarItem] {
+            hostedRememberedItems[section, default: []].filter { item in
+                !seenInfos.contains(item.info) && runningPIDs.contains(item.ownerPID)
+            }
+        }
+
+        if isHiddenSectionLaidOut {
+            hostedRememberedItems[.hidden] = cache[.hidden]
+        } else {
+            let remembered = rememberedItems(for: .hidden)
+            seenInfos.formUnion(remembered.map { $0.info })
+            cache[.hidden] = remembered + cache[.hidden]
+        }
+
+        if isAlwaysHiddenSectionEnabled {
+            if isAlwaysHiddenSectionLaidOut {
+                hostedRememberedItems[.alwaysHidden] = cache[.alwaysHidden]
+            } else {
+                cache[.alwaysHidden] = rememberedItems(for: .alwaysHidden) + cache[.alwaysHidden]
+            }
+        }
+
+        hostedRememberedItems[.visible] = cache[.visible]
+
+        if itemCache != cache {
+            Logger.itemManager.debug("Caching hosted menu bar items")
+            itemCache = cache
+        }
+    }
+
+    /// Shows all sections, refreshes the item cache and image cache, ensures that
+    /// the control items are correctly arranged, and restores the sections.
+    func surveyHostedItems() async {
+        guard
+            HostedMenuBar.isActive,
+            let appState
+        else {
+            return
+        }
+        Logger.itemManager.info("Surveying hosted menu bar items")
+        let menuBarManager = appState.menuBarManager
+        await menuBarManager.forceSectionsShownAndWait(reason: .survey, discoverHiddenItems: true)
+        await arrangeHostedControlItems()
+        await cacheHostedItems()
+        if ScreenCapture.cachedCheckPermissions() {
+            await appState.imageCache.updateCacheWithoutChecks(sections: MenuBarSection.Name.allCases)
+        }
+        menuBarManager.setSectionsForcedShown(false, reason: .survey)
+    }
+
+    /// Returns the current frames of the laid out items, including the spacers
+    /// that are owned by Ice, sorted from left to right.
+    private func hostedLaidOutRecords() async -> [HostedMenuBarRegistry.Record] {
+        let registry = HostedMenuBarRegistry.shared
+        await registry.refreshInBackground()
+        return registry.laidOutWindowIDs(includeSpacers: true).compactMap(registry.record)
+    }
+
+    /// Performs the given operation while the mouse cursor is hidden and Ice's
+    /// event monitors are stopped, restoring the cursor location afterwards.
+    private func withHiddenCursor<T>(_ operation: () async throws -> T) async rethrows -> T {
+        let cursorLocation = MouseCursor.locationCoreGraphics
+        appState?.eventManager.stopAll()
+        MouseCursor.hide()
+        defer {
+            if let cursorLocation {
+                MouseCursor.warp(to: cursorLocation)
+            }
+            MouseCursor.show()
+            appState?.eventManager.startAll()
+        }
+        return try await operation()
+    }
+
+    /// Drags the item with the given info so that it is directly to the left or
+    /// right of the item with the given target info.
+    ///
+    /// - Returns: A Boolean value that indicates whether the item ended up in the
+    ///   correct position.
+    private func hostedDrag(
+        _ info: MenuBarItemInfo,
+        toLeftOf isLeft: Bool,
+        of targetInfo: MenuBarItemInfo,
+        attempts: Int = 3
+    ) async -> Bool {
+        func isInCorrectPosition(_ records: [HostedMenuBarRegistry.Record]) -> Bool {
+            guard
+                let index = records.firstIndex(where: { $0.info == info }),
+                let targetIndex = records.firstIndex(where: { $0.info == targetInfo })
+            else {
+                return false
+            }
+            return isLeft ? index + 1 == targetIndex : index - 1 == targetIndex
+        }
+
+        for attempt in 1...attempts {
+            let records = await hostedLaidOutRecords()
+            if isInCorrectPosition(records) {
+                return true
+            }
+            guard
+                let record = records.first(where: { $0.info == info }),
+                let target = records.first(where: { $0.info == targetInfo })
+            else {
+                Logger.itemManager.warning("Couldn't find \(info) or \(targetInfo) in the menu bar")
+                return false
+            }
+            Logger.itemManager.info("Moving \(info) to the \(isLeft ? "left" : "right") of \(targetInfo) (attempt \(attempt))")
+            let startPoint = CGPoint(x: record.frame.midX, y: record.frame.midY)
+            let endPoint = CGPoint(
+                x: Self.hostedDropLocation(for: record, toLeftOf: isLeft, of: target, in: records),
+                y: target.frame.midY
+            )
+            lastItemMoveStartDate = .now
+            await HostedMenuBar.commandDrag(from: startPoint, to: endPoint)
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+
+        return await isInCorrectPosition(hostedLaidOutRecords())
+    }
+
+    /// Returns the horizontal location to drop a dragged item at, in order to
+    /// place it directly to the left or right of a target item.
+    ///
+    /// The system inserts a dragged item according to the location of its center
+    /// relative to the midpoints of the other items, as they were laid out before
+    /// the drag began. The location is computed as the point halfway between the
+    /// midpoints of the two items that the dragged item should end up between.
+    private static func hostedDropLocation(
+        for record: HostedMenuBarRegistry.Record,
+        toLeftOf isLeft: Bool,
+        of target: HostedMenuBarRegistry.Record,
+        in records: [HostedMenuBarRegistry.Record]
+    ) -> CGFloat {
+        let others = records.filter { $0.windowID != record.windowID }.map { $0.frame }
+        let targetFrame = target.frame
+        guard let targetIndex = others.firstIndex(of: targetFrame) else {
+            return isLeft ? targetFrame.minX + 1 : targetFrame.maxX - 1
+        }
+        if isLeft {
+            if others.indices.contains(targetIndex - 1) {
+                return (others[targetIndex - 1].midX + targetFrame.midX) / 2
+            }
+            return targetFrame.minX - 2
+        } else {
+            if others.indices.contains(targetIndex + 1) {
+                return (targetFrame.midX + others[targetIndex + 1].midX) / 2
+            }
+            return targetFrame.maxX + 2
+        }
+    }
+
+    /// Ensures that each section divider has its spacer directly to its left,
+    /// and that the always-hidden section divider is to the left of the hidden
+    /// section divider.
+    func arrangeHostedControlItems() async {
+        guard
+            HostedMenuBar.isActive,
+            !isArrangingHostedControlItems,
+            let appState,
+            let hiddenSection = appState.menuBarManager.section(withName: .hidden)
+        else {
+            return
+        }
+
+        let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden)
+        let isAlwaysHiddenSectionEnabled = alwaysHiddenSection?.isEnabled == true
+
+        let hiddenInfo = MenuBarItemInfo.hiddenControlItem
+        let hiddenSpacerInfo = MenuBarItemInfo(namespace: .ice, title: hiddenSection.controlItem.spacerAutosaveName)
+        let alwaysHiddenInfo = MenuBarItemInfo.alwaysHiddenControlItem
+        let alwaysHiddenSpacerInfo = alwaysHiddenSection.map {
+            MenuBarItemInfo(namespace: .ice, title: $0.controlItem.spacerAutosaveName)
+        }
+
+        func isArranged(_ records: [HostedMenuBarRegistry.Record]) -> Bool {
+            let infos = records.map { $0.info }
+            guard
+                let hiddenIndex = infos.firstIndex(of: hiddenInfo),
+                let hiddenSpacerIndex = infos.firstIndex(of: hiddenSpacerInfo),
+                hiddenSpacerIndex + 1 == hiddenIndex
+            else {
+                return false
+            }
+            if
+                isAlwaysHiddenSectionEnabled,
+                let alwaysHiddenSpacerInfo
+            {
+                guard
+                    let alwaysHiddenIndex = infos.firstIndex(of: alwaysHiddenInfo),
+                    let alwaysHiddenSpacerIndex = infos.firstIndex(of: alwaysHiddenSpacerInfo),
+                    alwaysHiddenSpacerIndex + 1 == alwaysHiddenIndex,
+                    alwaysHiddenIndex < hiddenSpacerIndex
+                else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        guard await !isArranged(hostedLaidOutRecords()) else {
+            return
+        }
+
+        guard !isMouseButtonDown else {
+            Logger.itemManager.debug("Mouse button is down, so will not arrange control items")
+            return
+        }
+
+        isArrangingHostedControlItems = true
+        itemMoveCount += 1
+        defer {
+            isArrangingHostedControlItems = false
+            itemMoveCount -= 1
+        }
+
+        Logger.itemManager.info("Arranging hosted control items")
+
+        let menuBarManager = appState.menuBarManager
+        await menuBarManager.forceSectionsShownAndWait(reason: .arrangingItems)
+        defer {
+            menuBarManager.setSectionsForcedShown(false, reason: .arrangingItems)
+        }
+
+        // Give the spacers a width that can be dragged.
+        let controlItems = menuBarManager.sections.map { $0.controlItem }
+        for controlItem in controlItems {
+            controlItem.setSpacerGrabbable(true)
+        }
+        defer {
+            for controlItem in controlItems {
+                controlItem.setSpacerGrabbable(false)
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+
+        await withHiddenCursor {
+            for _ in 1...2 {
+                let records = await hostedLaidOutRecords()
+                if isArranged(records) {
+                    break
+                }
+                let infos = records.map { $0.info }
+                if
+                    isAlwaysHiddenSectionEnabled,
+                    let alwaysHiddenIndex = infos.firstIndex(of: alwaysHiddenInfo),
+                    let hiddenIndex = infos.firstIndex(of: hiddenInfo),
+                    alwaysHiddenIndex > hiddenIndex
+                {
+                    _ = await hostedDrag(alwaysHiddenInfo, toLeftOf: true, of: hiddenInfo)
+                }
+                _ = await hostedDrag(hiddenSpacerInfo, toLeftOf: true, of: hiddenInfo)
+                if
+                    isAlwaysHiddenSectionEnabled,
+                    let alwaysHiddenSpacerInfo
+                {
+                    _ = await hostedDrag(alwaysHiddenSpacerInfo, toLeftOf: true, of: alwaysHiddenInfo)
+                }
+            }
+        }
+
+        reapplyControlItemLengths()
+
+        if await isArranged(hostedLaidOutRecords()) {
+            Logger.itemManager.info("Hosted control items are arranged")
+        } else {
+            Logger.itemManager.error("Failed to arrange hosted control items")
+        }
+    }
+
+    /// Moves a menu bar item to the given destination on systems where menu bar
+    /// items are hosted by the system.
+    private func hostedMove(item: MenuBarItem, to destination: MoveDestination) async throws {
+        guard item.isMovable else {
+            throw EventError(code: .notMovable, item: item)
+        }
+        guard let appState else {
+            throw EventError(code: .invalidAppState, item: item)
+        }
+
+        do {
+            try await waitForNoModifiersPressed()
+            try await waitForMouseToStopMoving()
+        } catch {
+            throw EventError(code: .couldNotComplete, item: item)
+        }
+
+        itemMoveCount += 1
+        defer {
+            itemMoveCount -= 1
+        }
+
+        let menuBarManager = appState.menuBarManager
+        await menuBarManager.forceSectionsShownAndWait(reason: .arrangingItems)
+        defer {
+            menuBarManager.setSectionsForcedShown(false, reason: .arrangingItems)
+        }
+
+        var isLeft: Bool
+        var targetInfo: MenuBarItemInfo
+        switch destination {
+        case .leftOfItem(let target):
+            isLeft = true
+            targetInfo = target.info
+        case .rightOfItem(let target):
+            isLeft = false
+            targetInfo = target.info
+        }
+
+        // Items that are placed directly to the left of a section divider need
+        // to go to the left of the divider's spacer instead.
+        if isLeft {
+            for section in menuBarManager.sections {
+                let controlItem = section.controlItem
+                guard
+                    controlItem.isSectionDivider,
+                    controlItem.hasActiveSpacer,
+                    targetInfo == MenuBarItemInfo(namespace: .ice, title: Self.controlItemTitle(for: section.name))
+                else {
+                    continue
+                }
+                targetInfo = MenuBarItemInfo(namespace: .ice, title: controlItem.spacerAutosaveName)
+            }
+        } else if
+            targetInfo == .hiddenControlItem || targetInfo == .alwaysHiddenControlItem
+        {
+            // Section dividers can have a length of zero, which makes it impossible
+            // to drop an item on their right half. Target the next item instead.
+            let records = await hostedLaidOutRecords()
+            if
+                let index = records.firstIndex(where: { $0.info == targetInfo }),
+                let next = records[(index + 1)...].first(where: { $0.info != item.info })
+            {
+                isLeft = true
+                targetInfo = next.info
+            }
+        }
+
+        Logger.itemManager.info("Moving \(item.logString) to \(destination.logString)")
+
+        let success = await withHiddenCursor {
+            await hostedDrag(item.info, toLeftOf: isLeft, of: targetInfo)
+        }
+
+        // The system resets the length of items with a length of zero when the
+        // items in the menu bar are rearranged.
+        reapplyControlItemLengths()
+
+        // Dropping an item next to a divider can separate the divider from its
+        // spacer, so make sure the control items are still arranged.
+        await arrangeHostedControlItems()
+        await cacheHostedItems()
+
+        guard success else {
+            throw EventError(code: .couldNotComplete, item: item)
+        }
+        Logger.itemManager.info("Successfully moved \(item.logString)")
+    }
+
+    /// Reapplies the lengths of the control items and their spacers.
+    private func reapplyControlItemLengths() {
+        for section in appState?.menuBarManager.sections ?? [] {
+            section.controlItem.reapplyLengths()
+        }
+    }
+
+    /// Returns the title of the control item for the given section.
+    private static func controlItemTitle(for section: MenuBarSection.Name) -> String {
+        switch section {
+        case .visible: ControlItem.Identifier.iceIcon.rawValue
+        case .hidden: ControlItem.Identifier.hidden.rawValue
+        case .alwaysHidden: ControlItem.Identifier.alwaysHidden.rawValue
+        }
+    }
+
+    /// Clicks a menu bar item on systems where menu bar items are hosted by
+    /// the system.
+    private func hostedClick(item: MenuBarItem, with mouseButton: CGMouseButton) async throws {
+        let registry = HostedMenuBarRegistry.shared
+        await registry.refreshInBackground()
+
+        guard
+            let record = registry.record(for: item.info),
+            record.isLaidOut
+        else {
+            throw EventError(code: .invalidItem, item: item)
+        }
+
+        Logger.itemManager.info("Clicking \(item.logString) with \(mouseButton.logString)")
+
+        if let element = record.element {
+            switch mouseButton {
+            case .left:
+                if HostedMenuBar.performAction(kAXPressAction, on: element) {
+                    return
+                }
+            case .right:
+                if HostedMenuBar.performAction(kAXShowMenuAction, on: element) {
+                    return
+                }
+            default:
+                break
+            }
+        }
+
+        let point = CGPoint(x: record.frame.midX, y: record.frame.midY)
+        await withHiddenCursor {
+            await HostedMenuBar.click(at: point, with: mouseButton)
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Temporarily shows an item on systems where menu bar items are hosted by
+    /// the system.
+    ///
+    /// Items can't be moved while they are hidden, so all sections are shown
+    /// until the item's interface is closed.
+    private func hostedTempShowItem(_ item: MenuBarItem, clickWhenFinished: Bool, mouseButton: CGMouseButton) {
+        guard let appState else {
+            return
+        }
+
+        hostedTempShowTask?.cancel()
+        hostedTempShowTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+
+            let menuBarManager = appState.menuBarManager
+            let registry = HostedMenuBarRegistry.shared
+            await registry.refreshInBackground()
+
+            let isLaidOut = registry.record(for: item.info)?.isLaidOut == true
+            if !isLaidOut {
+                Logger.itemManager.info("Temporarily showing \(item.logString)")
+                await menuBarManager.forceSectionsShownAndWait(reason: .temporarilyShownItem)
+            }
+
+            let initialWindowIDs = Set(WindowInfo.getOnScreenWindows().map { $0.windowID })
+
+            if clickWhenFinished {
+                do {
+                    try await click(item: item, with: mouseButton)
+                } catch {
+                    Logger.itemManager.error("ERROR: \(error)")
+                }
+            }
+
+            guard menuBarManager.isForcingSectionsShown(for: .temporarilyShownItem) else {
+                return
+            }
+
+            // Wait for the item's interface to appear.
+            try? await Task.sleep(for: .milliseconds(300))
+
+            let interfaceWindowIDs = Set(
+                WindowInfo.getOnScreenWindows()
+                    .filter { !initialWindowIDs.contains($0.windowID) }
+                    .map { $0.windowID }
+            )
+
+            let interval = appState.settingsManager.advancedSettingsManager.tempShowInterval
+            let startDate = Date.now
+
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled {
+                    return
+                }
+                let isShowingInterface = WindowInfo.getOnScreenWindows().contains { interfaceWindowIDs.contains($0.windowID) }
+                if isShowingInterface || isMouseButtonDown {
+                    continue
+                }
+                if Date.now.timeIntervalSince(startDate) >= interval || !interfaceWindowIDs.isEmpty {
+                    break
+                }
+            }
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            Logger.itemManager.info("Rehiding temporarily shown items")
+            menuBarManager.setSectionsForcedShown(false, reason: .temporarilyShownItem)
         }
     }
 }

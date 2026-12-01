@@ -491,7 +491,18 @@ extension EventManager {
             return false
         }
         let menuBarItems = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: true)
-        return menuBarItems.contains { $0.frame.contains(mouseLocation) }
+        return menuBarItems.contains { item in
+            if
+                HostedMenuBar.isActive,
+                item.info == .hiddenControlItem || item.info == .alwaysHiddenControlItem,
+                item.frame.width > 100
+            {
+                // On systems where menu bar items are hosted by the system, expanded
+                // control items are laid out in the menu bar and cover its empty space.
+                return false
+            }
+            return item.frame.contains(mouseLocation)
+        }
     }
 
     /// A Boolean value that indicates whether the mouse pointer is within

@@ -106,6 +106,22 @@ final class MenuBarItemImageCache: ObservableObject {
 
         let items = await appState.itemManager.itemCache[section]
 
+        if HostedMenuBar.isActive {
+            // Only the items that are currently laid out can be captured.
+            let registry = HostedMenuBarRegistry.shared
+            registry.refreshIfNeeded()
+            var frames = [MenuBarItemInfo: CGRect]()
+            for item in items {
+                if
+                    let record = registry.record(for: item.info),
+                    record.isLaidOut
+                {
+                    frames[item.info] = record.frame
+                }
+            }
+            return HostedMenuBar.captureImages(for: frames, on: screen.displayID)
+        }
+
         var images = [MenuBarItemInfo: CGImage]()
         let backingScaleFactor = screen.backingScaleFactor
         let displayBounds = CGDisplayBounds(screen.displayID)
@@ -206,6 +222,11 @@ final class MenuBarItemImageCache: ObservableObject {
             }
             let sectionImages = await createImages(for: section, screen: screen)
             guard !sectionImages.isEmpty else {
+                if HostedMenuBar.isActive {
+                    // Items in hidden sections are not laid out, so they can't be
+                    // captured. Keep their previously captured images.
+                    continue
+                }
                 Logger.imageCache.warning("Update image cache failed for \(section.logString)")
                 continue
             }

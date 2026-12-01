@@ -82,7 +82,7 @@ struct MenuBarItem {
             return bestName
         }
         // by default, use the application name, but handle a few special cases
-        return switch MenuBarItemInfo.Namespace(owningApplication.bundleIdentifier) {
+        return switch info.namespace {
         case .controlCenter:
             switch title {
             case "AccessibilityShortcuts": "Accessibility Shortcuts"
@@ -130,6 +130,14 @@ struct MenuBarItem {
         self.info = MenuBarItemInfo(uncheckedItemWindow: itemWindow)
     }
 
+    /// Creates a menu bar item from a record of an item that is hosted by the system.
+    ///
+    /// - Note: See ``HostedMenuBar`` for more information.
+    init(hostedRecord record: HostedMenuBarRegistry.Record) {
+        self.window = record.windowInfo
+        self.info = record.info
+    }
+
     /// Creates a menu bar item.
     ///
     /// The parameters passed into this initializer are verified during the menu
@@ -153,6 +161,13 @@ struct MenuBarItem {
     /// - Parameter windowID: An identifier for a window that contains information
     ///   about the item.
     init?(windowID: CGWindowID) {
+        if HostedMenuBar.isSyntheticWindowID(windowID) {
+            guard let record = HostedMenuBarRegistry.shared.record(for: windowID) else {
+                return nil
+            }
+            self.init(hostedRecord: record)
+            return
+        }
         guard let window = WindowInfo(windowID: windowID) else {
             return nil
         }

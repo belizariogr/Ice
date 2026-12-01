@@ -10,6 +10,11 @@ import ScreenCaptureKit
 enum ScreenCapture {
     /// Returns a Boolean value that indicates whether the app has been granted screen capture permissions.
     static func checkPermissions() -> Bool {
+        if HostedMenuBar.isActive {
+            // Hosted menu bar items are discovered through the Accessibility API,
+            // so their titles can't be used to infer the permissions state.
+            return CGPreflightScreenCaptureAccess()
+        }
         for item in MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true) {
             // Don't check items owned by Ice.
             if item.owningApplication == .current {
