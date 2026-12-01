@@ -2000,6 +2000,22 @@ extension MenuBarItemManager {
         }
     }
 
+    /// Ends a temporary show of an item on systems where menu bar items are hosted
+    /// by the system, so that an explicit request to show or hide a section takes
+    /// effect immediately.
+    func endHostedTempShow() {
+        guard
+            HostedMenuBar.isActive,
+            let menuBarManager = appState?.menuBarManager,
+            menuBarManager.isForcingSectionsShown(for: .temporarilyShownItem)
+        else {
+            return
+        }
+        hostedTempShowTask?.cancel()
+        hostedTempShowTask = nil
+        menuBarManager.setSectionsForcedShown(false, reason: .temporarilyShownItem)
+    }
+
     /// Temporarily shows an item on systems where menu bar items are hosted by
     /// the system.
     ///

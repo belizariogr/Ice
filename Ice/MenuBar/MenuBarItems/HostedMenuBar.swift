@@ -55,6 +55,42 @@ enum HostedMenuBar {
         // The window includes 16 points of padding, so leave a small margin.
         return max((width / 2).rounded(.down) - 20, 100)
     }
+
+    /// Converts a frame in AppKit screen coordinates to Core Graphics screen
+    /// coordinates, where the origin is at the top left of the main display.
+    @MainActor
+    static func coreGraphicsFrame(fromAppKitFrame frame: CGRect) -> CGRect {
+        guard let primaryScreen = NSScreen.screens.first else {
+            return frame
+        }
+        var result = frame
+        result.origin.y = primaryScreen.frame.maxY - frame.maxY
+        return result
+    }
+
+    /// Returns a Boolean value that indicates whether there is a menu bar item
+    /// that is owned by another process at the given location.
+    ///
+    /// - Parameter point: A location in Core Graphics screen coordinates.
+    static func isMenuBarItem(at point: CGPoint) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.1)
+        var element: AXUIElement?
+        guard
+            AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
+            let element
+        else {
+            return false
+        }
+        var pid: pid_t = 0
+        AXUIElementGetPid(element, &pid)
+        guard pid != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        var subrole: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        return (subrole as? String) == "AXMenuExtra"
+    }
 }
 
 // MARK: - HostedMenuBarRegistry

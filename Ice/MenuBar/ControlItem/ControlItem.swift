@@ -79,6 +79,17 @@ final class ControlItem {
     /// A horizontal constraint for the spacer's content view.
     private let spacerConstraint: NSLayoutConstraint?
 
+    /// The hiding state that the lengths were last applied for.
+    private var appliedLengthState: HidingState?
+
+    /// The second half of a transition between hiding states that is waiting
+    /// to be applied.
+    private var lengthTransitionWork: DispatchWorkItem?
+
+    /// A Boolean value that indicates whether the lengths are scheduled to be
+    /// applied on the next pass of the run loop.
+    private var isApplyLengthsScheduled = false
+
     /// The control item's identifier.
     private let identifier: Identifier
 
@@ -214,33 +225,16 @@ final class ControlItem {
             .store(in: &c)
 
         Publishers.CombineLatest3($isVisible, $state, $isForcedShown)
-            .sink { [weak self] (isVisible, state, isForcedShown) in
-                guard
-                    let self,
-                    let section
-                else {
+            .sink { [weak self] _ in
+                guard let self else {
                     return
                 }
-                let state: HidingState = isForcedShown ? .showItems : state
-                updateSpacer(for: state)
-                if isVisible {
-                    statusItem.length = switch section.name {
-                    case .visible: Lengths.standard
-                    case .hidden, .alwaysHidden:
-                        switch state {
-                        case .hideItems: Lengths.expanded
-                        case .showItems: Lengths.standard
-                        }
-                    }
-                    constraint?.isActive = true
+                if HostedMenuBar.isActive {
+                    // The published values change in several steps when the state
+                    // changes, so apply them together once they have settled.
+                    scheduleApplyLengths()
                 } else {
-                    statusItem.length = 0
-                    constraint?.isActive = false
-                    if let window {
-                        var size = window.frame.size
-                        size.width = 1
-                        window.setContentSize(size)
-                    }
+                    applyLengths()
                 }
             }
             .store(in: &c)
@@ -667,6 +661,107 @@ extension ControlItem {
         spacer?.isVisible == true
     }
 
+    /// Schedules the lengths of the control item and its spacer to be applied
+    /// on the next pass of the run loop.
+    private func scheduleApplyLengths() {
+        guard !isApplyLengthsScheduled else {
+            return
+        }
+        isApplyLengthsScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                return
+            }
+            isApplyLengthsScheduled = false
+            applyLengths()
+        }
+    }
+
+    /// Applies the lengths of the control item and its spacer for the current
+    /// hiding state.
+    ///
+    /// On systems where menu bar items are hosted by the system, every change of
+    /// an item's length is animated, and the system applies the changes to the
+    /// control item and its spacer separately, in an unpredictable order. Items
+    /// that are hidden appear as soon as they fit in the menu bar, so depending
+    /// on the length of the application menus, they would either fade in at their
+    /// final location or slide in along with the shrinking control item. Apply
+    /// the changes in a fixed order with a delay, so that showing the items always
+    /// slides them in from the left, and hiding them always slides them out to
+    /// the left before they disappear.
+    private func applyLengths() {
+        let state = effectiveState
+        let previousState = appliedLengthState
+        appliedLengthState = state
+
+        guard
+            HostedMenuBar.isActive,
+            spacer?.isVisible == true,
+            let previousState,
+            previousState != state || lengthTransitionWork != nil
+        else {
+            reapplyLengths()
+            return
+        }
+
+        lengthTransitionWork?.cancel()
+
+        let work: DispatchWorkItem
+        let delay: TimeInterval
+        switch state {
+        case .showItems:
+            // Collapse the spacer first, so that the hidden items are laid out
+            // against the expanded control item, then collapse the control item.
+            updateSpacer(for: .showItems)
+            work = DispatchWorkItem { [weak self] in
+                self?.lengthTransitionWork = nil
+                self?.applyControlItemLength()
+            }
+            delay = 0.06
+        case .hideItems:
+            // Expand the control item first, pushing the items to the left, then
+            // expand the spacer once the animation has finished, so that the items
+            // that are still visible are dropped from the menu bar.
+            applyControlItemLength()
+            work = DispatchWorkItem { [weak self] in
+                guard let self else {
+                    return
+                }
+                lengthTransitionWork = nil
+                updateSpacer(for: effectiveState)
+            }
+            delay = 0.5
+        }
+        lengthTransitionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Applies the length of the control item for the current hiding state.
+    private func applyControlItemLength() {
+        guard let section else {
+            return
+        }
+        if isVisible {
+            statusItem.length = switch section.name {
+            case .visible: Lengths.standard
+            case .hidden, .alwaysHidden:
+                switch effectiveState {
+                case .hideItems: Lengths.expanded
+                case .showItems: Lengths.standard
+                }
+            }
+            constraint?.isActive = true
+        } else {
+            statusItem.length = 0
+            constraint?.isActive = false
+            if let window {
+                var size = window.frame.size
+                size.width = 1
+                window.setContentSize(size)
+            }
+        }
+    }
+
     /// Updates the length of the spacer for the given hiding state.
     private func updateSpacer(for state: HidingState) {
         guard
@@ -691,10 +786,10 @@ extension ControlItem {
 
     /// Reapplies the lengths of the control item and its spacer.
     func reapplyLengths() {
-        // Setting the published property triggers the observer that applies
-        // the lengths, even if the value doesn't change.
-        let isVisible = isVisible
-        self.isVisible = isVisible
+        lengthTransitionWork?.cancel()
+        lengthTransitionWork = nil
+        updateSpacer(for: effectiveState)
+        applyControlItemLength()
     }
 
     /// Temporarily gives the spacer a width that can be dragged with the mouse.

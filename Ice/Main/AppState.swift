@@ -127,9 +127,6 @@ final class AppState: ObservableObject {
                         return
                     }
                     navigationState.isSettingsPresented = isVisible
-                    if !isVisible {
-                        menuBarManager.setSectionsForcedShown(false, reason: .layoutSettings)
-                    }
                 }
                 .store(in: &c)
         } else {

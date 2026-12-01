@@ -450,8 +450,6 @@ struct MenuBarAverageColorInfo: Hashable {
 /// be discovered, captured, moved, or clicked. Ice temporarily shows all sections
 /// whenever it needs to do one of these things.
 enum HostedForcedShowReason: Hashable {
-    /// The menu bar layout settings pane is visible.
-    case layoutSettings
     /// Ice is surveying the items in the menu bar.
     case survey
     /// Ice is arranging items in the menu bar.
@@ -504,9 +502,10 @@ extension MenuBarManager {
     func forceSectionsShownAndWait(reason: HostedForcedShowReason, discoverHiddenItems: Bool = false) async {
         setSectionsForcedShown(true, reason: reason)
         let elapsed = Date.now.timeIntervalSince(lastForcedShowChangeDate)
-        // Discovering hidden items requires every item to be laid out, so
-        // allow more time for the system to finish.
-        let settleTime: TimeInterval = discoverHiddenItems ? 0.8 : 0.45
+        // The control items collapse with an animation after a short delay (see
+        // ControlItem.applyLengths). Discovering hidden items requires every
+        // item to be laid out, so allow more time for the system to finish.
+        let settleTime: TimeInterval = discoverHiddenItems ? 1.0 : 0.8
         if elapsed < settleTime {
             try? await Task.sleep(for: .seconds(settleTime - elapsed))
         }
