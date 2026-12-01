@@ -53,6 +53,22 @@ final class MenuBarManager: ObservableObject {
     /// prepared for the current pass of the run loop.
     private var isPreparingHostedCurtain = false
 
+    /// The time of the last left mouse down event that the app has observed,
+    /// in seconds since system startup.
+    var lastLeftMouseDownTime: TimeInterval?
+
+    /// The time of the last click on a control item that toggled a section,
+    /// in seconds since system startup.
+    private var lastControlItemToggleTime: TimeInterval?
+
+    /// The time of the last click in an empty area of the menu bar that toggled
+    /// a section, in seconds since system startup.
+    private var lastShowOnClickToggleTime: TimeInterval?
+
+    /// The time of the mouse down event of the last click in an empty area of
+    /// the menu bar that toggled a section, in seconds since system startup.
+    private var lastShowOnClickMouseDownTime: TimeInterval?
+
     /// The panel that contains the Ice Bar interface.
     let iceBarPanel: IceBarPanel
 
@@ -480,6 +496,57 @@ extension MenuBarManager {
     /// be shown for the given reason.
     func isForcingSectionsShown(for reason: HostedForcedShowReason) -> Bool {
         forcedShowReasons.contains(reason)
+    }
+
+    /// Claims the toggle of a section for a click on a control item.
+    ///
+    /// A click on a control item can also be handled as a click in an empty area
+    /// of the menu bar (for example, when the location of the item can't be
+    /// determined), which would toggle the section a second time and undo the
+    /// first toggle. Only the first toggle for a click is allowed.
+    ///
+    /// - Returns: A Boolean value that indicates whether the caller should toggle
+    ///   the section.
+    func claimControlItemClickToggle() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if
+            let lastShowOnClickToggleTime,
+            let lastLeftMouseDownTime,
+            lastShowOnClickToggleTime >= lastLeftMouseDownTime - 0.05,
+            now - lastShowOnClickToggleTime < 1
+        {
+            // The section was already toggled for the current click.
+            return false
+        }
+        lastControlItemToggleTime = now
+        return true
+    }
+
+    /// Claims the toggle of a section for a click in an empty area of the menu bar.
+    ///
+    /// - Parameter mouseDownTime: The time of the click's mouse down event,
+    ///   in seconds since system startup.
+    /// - Returns: A Boolean value that indicates whether the caller should toggle
+    ///   the section.
+    func claimShowOnClickToggle(mouseDownTime: TimeInterval) -> Bool {
+        if
+            let lastControlItemToggleTime,
+            lastControlItemToggleTime >= mouseDownTime - 0.05
+        {
+            // A control item was clicked, and has already toggled the section.
+            return false
+        }
+        if
+            let lastShowOnClickMouseDownTime,
+            abs(mouseDownTime - lastShowOnClickMouseDownTime) < 0.25
+        {
+            // On systems where menu bar items are hosted by the system, a click
+            // can be received both from the system and from the app's own items.
+            return false
+        }
+        lastShowOnClickToggleTime = ProcessInfo.processInfo.systemUptime
+        lastShowOnClickMouseDownTime = mouseDownTime
+        return true
     }
 
     /// Adds or removes a reason for forcing all sections to be shown.

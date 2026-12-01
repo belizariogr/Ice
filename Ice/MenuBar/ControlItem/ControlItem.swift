@@ -143,6 +143,14 @@ final class ControlItem {
         identifier != .iceIcon
     }
 
+    /// A Boolean value that indicates whether the control item performs its
+    /// action when it is clicked.
+    ///
+    /// Expanded section dividers disable their cells.
+    var respondsToClicks: Bool {
+        statusItem.button?.cell?.isEnabled ?? false
+    }
+
     /// A Boolean value that indicates whether the control item is currently
     /// displayed in the menu bar.
     var isAddedToMenuBar: Bool {
@@ -485,15 +493,24 @@ final class ControlItem {
                 isVisible = appState.settingsManager.advancedSettingsManager.showSectionDividers
                 // Enable the cell, as it may have been previously disabled.
                 button.cell?.isEnabled = true
-                // Set the image based on the section name and the hiding state.
-                switch section.name {
-                case .hidden:
-                    button.image = ControlItemImage.builtin(.chevronLarge).nsImage(for: appState)
-                case .alwaysHidden:
-                    button.image = ControlItemImage.builtin(.chevronSmall).nsImage(for: appState)
-                case .visible: break
+                if HostedMenuBar.isActive {
+                    // The length of the divider is applied after a delay, so the
+                    // image would be drawn inside the expanded divider. Set it when
+                    // the divider has collapsed.
+                    button.image = nil
+                    return
                 }
+                button.image = dividerImage(for: section.name, appState: appState)
             }
+        }
+    }
+
+    /// Returns the image of a section divider that is shown.
+    private func dividerImage(for name: MenuBarSection.Name, appState: AppState) -> NSImage? {
+        switch name {
+        case .hidden: ControlItemImage.builtin(.chevronLarge).nsImage(for: appState)
+        case .alwaysHidden: ControlItemImage.builtin(.chevronSmall).nsImage(for: appState)
+        case .visible: nil
         }
     }
 
@@ -516,7 +533,7 @@ final class ControlItem {
                 if let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden) {
                     alwaysHiddenSection.toggle()
                 }
-            } else {
+            } else if appState.menuBarManager.claimControlItemClickToggle() {
                 section?.toggle()
             }
         case .rightMouseUp:
@@ -804,6 +821,14 @@ extension ControlItem {
                 }
             }
             constraint?.isActive = true
+            if
+                isSectionDivider,
+                effectiveState == .showItems,
+                let appState,
+                let button = statusItem.button
+            {
+                button.image = dividerImage(for: section.name, appState: appState)
+            }
         } else {
             statusItem.length = 0
             constraint?.isActive = false

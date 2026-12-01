@@ -130,6 +130,10 @@ final class MenuBarItemManager: ObservableObject {
     /// The task that rehides the sections after an item was temporarily shown.
     private var hostedTempShowTask: Task<Void, Never>?
 
+    /// Incremented each time an item is temporarily shown on systems where menu
+    /// bar items are hosted by the system.
+    private var hostedTempShowGeneration = 0
+
     /// A Boolean value that indicates whether the hosted control items are
     /// currently being arranged.
     private var isArrangingHostedControlItems = false
@@ -2130,19 +2134,36 @@ extension MenuBarItemManager {
         }
 
         hostedTempShowTask?.cancel()
+        hostedTempShowGeneration += 1
+        let generation = hostedTempShowGeneration
         hostedTempShowTask = Task { [weak self] in
             guard let self else {
                 return
             }
 
             let menuBarManager = appState.menuBarManager
+            defer {
+                // A task that is cancelled while it shows the sections must not
+                // leave them shown, unless a newer temporary show has taken over.
+                if Task.isCancelled && hostedTempShowGeneration == generation {
+                    menuBarManager.setSectionsForcedShown(false, reason: .temporarilyShownItem)
+                }
+            }
+
             let registry = HostedMenuBarRegistry.shared
             await registry.refreshInBackground()
+
+            guard !Task.isCancelled else {
+                return
+            }
 
             let isLaidOut = registry.record(for: item.info)?.isLaidOut == true
             if !isLaidOut {
                 Logger.itemManager.info("Temporarily showing \(item.logString)")
                 await menuBarManager.forceSectionsShownAndWait(reason: .temporarilyShownItem)
+                guard !Task.isCancelled else {
+                    return
+                }
             }
 
             let initialWindowIDs = Set(WindowInfo.getOnScreenWindows().map { $0.windowID })

@@ -30,6 +30,7 @@ final class EventManager {
         }
         switch event.type {
         case .leftMouseDown:
+            appState?.menuBarManager.lastLeftMouseDownTime = event.timestamp
             handleShowOnClick(with: event)
             handleSmartRehide(with: event)
         case .rightMouseDown:
@@ -158,10 +159,13 @@ extension EventManager {
         }
 
         // Clicks on Ice's own items are handled by the items. Without this check,
-        // a click on the Ice icon could toggle the section twice.
+        // a click on the Ice icon could toggle the section twice. Expanded section
+        // dividers don't respond to clicks, and cover the empty menu bar space.
         if
             let window = event.window,
-            appState.menuBarManager.sections.contains(where: { $0.controlItem.window === window })
+            appState.menuBarManager.sections.contains(where: { section in
+                section.controlItem.window === window && section.controlItem.respondsToClicks
+            })
         {
             return
         }
@@ -170,9 +174,17 @@ extension EventManager {
             return
         }
 
+        let mouseDownTime = event.timestamp
+
         Task {
             // Short delay helps the toggle action feel more natural.
             try? await Task.sleep(for: .milliseconds(50))
+
+            // The click may have been on a control item that already toggled
+            // the section.
+            guard appState.menuBarManager.claimShowOnClickToggle(mouseDownTime: mouseDownTime) else {
+                return
+            }
 
             if NSEvent.modifierFlags == .control {
                 handleShowRightClickMenu()
