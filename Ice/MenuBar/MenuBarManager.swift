@@ -43,6 +43,16 @@ final class MenuBarManager: ObservableObject {
     /// The last time that the forced shown state of the sections changed.
     private var lastForcedShowChangeDate = Date.distantPast
 
+    /// The curtain that covers the menu bar while sections are shown or hidden.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBarCurtain`` for more information.
+    let hostedCurtain = HostedMenuBarCurtain()
+
+    /// A Boolean value that indicates whether the curtain has already been
+    /// prepared for the current pass of the run loop.
+    private var isPreparingHostedCurtain = false
+
     /// The panel that contains the Ice Bar interface.
     let iceBarPanel: IceBarPanel
 
@@ -66,6 +76,7 @@ final class MenuBarManager: ObservableObject {
     func performSetup() {
         initializeSections()
         configureCancellables()
+        configureHostedCurtain()
         iceBarPanel.performSetup()
     }
 
@@ -490,6 +501,75 @@ extension MenuBarManager {
         for section in sections {
             section.controlItem.isForcedShown = isForced
         }
+    }
+
+    /// A Boolean value that indicates whether a section of Ice is hidden in the
+    /// menu bar, according to the hiding states that are being applied.
+    var isHostedSectionHidden: Bool {
+        sections.contains { section in
+            section.controlItem.isSectionDivider &&
+            section.isEnabled &&
+            section.controlItem.effectiveState == .hideItems
+        }
+    }
+
+    /// Starts covering the system's overflow indicator while sections are hidden.
+    private func configureHostedCurtain() {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        hostedCurtain.onOverflowIndicatorClick = { [weak self] in
+            self?.section(withName: .hidden)?.show()
+        }
+        Timer.publish(every: 0.7, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                hostedCurtain.updateOverflowIndicatorCovers(isSectionHidden: isHostedSectionHidden)
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Called by a section divider right before it applies the lengths for a new
+    /// hiding state, so that the transition can be covered by the curtain.
+    func hostedSectionDividerWillApplyLengths() {
+        guard
+            HostedMenuBar.isActive,
+            !isPreparingHostedCurtain,
+            // Covering a rearrangement would hide the moves that it waits for.
+            !isForcingSectionsShown(for: .arrangingItems),
+            let appState
+        else {
+            return
+        }
+        // All dividers that change in this pass apply their lengths in the same
+        // pass, so prepare the curtain once, for all of them.
+        isPreparingHostedCurtain = true
+        DispatchQueue.main.async { [weak self] in
+            self?.isPreparingHostedCurtain = false
+        }
+
+        var revealed = [MenuBarSection.Name]()
+        var hidden = [MenuBarSection.Name]()
+        for section in sections where section.controlItem.isSectionDivider && section.isEnabled {
+            let controlItem = section.controlItem
+            guard let previousState = controlItem.appliedLengthState else {
+                continue
+            }
+            switch (previousState, controlItem.effectiveState) {
+            case (.hideItems, .showItems): revealed.append(section.name)
+            case (.showItems, .hideItems): hidden.append(section.name)
+            default: break
+            }
+        }
+        appState.itemManager.coverHostedTransition(
+            revealing: revealed,
+            hiding: hidden,
+            isSectionHiddenAfterwards: isHostedSectionHidden,
+            with: hostedCurtain
+        )
     }
 
     /// Forces all sections to be shown for the given reason, and waits for the

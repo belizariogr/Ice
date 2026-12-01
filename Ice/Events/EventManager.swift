@@ -333,7 +333,7 @@ extension EventManager {
             Task {
                 try? await Task.sleep(for: .milliseconds(600))
                 for section in appState.menuBarManager.sections {
-                    section.controlItem.reapplyLengths()
+                    section.controlItem.reapplyLengths(force: true)
                 }
                 await appState.itemManager.arrangeHostedControlItems()
             }
@@ -543,14 +543,16 @@ extension EventManager {
         // empty space of the menu bar, so they don't count as items.
         for section in appState?.menuBarManager.sections ?? [] {
             let controlItem = section.controlItem
-            guard
-                controlItem.isAddedToMenuBar,
-                let frame = controlItem.window.map({ HostedMenuBar.coreGraphicsFrame(fromAppKitFrame: $0.frame) }),
-                frame.contains(mouseLocation)
-            else {
+            guard controlItem.isAddedToMenuBar else {
                 continue
             }
-            return frame.width < 100
+            let windows = [controlItem.window].compactMap { $0 } + controlItem.activeSpacerWindows
+            for window in windows {
+                let frame = HostedMenuBar.coreGraphicsFrame(fromAppKitFrame: window.frame)
+                if frame.contains(mouseLocation) {
+                    return frame.width < 100 && window === controlItem.window
+                }
+            }
         }
         return HostedMenuBar.isMenuBarItem(at: mouseLocation)
     }

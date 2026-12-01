@@ -46,14 +46,28 @@ enum HostedMenuBar {
         isActive && windowID >= syntheticWindowIDBase
     }
 
+    /// The maximum number of spacers that each section divider can use.
+    static let maximumSpacerCount = 4
+
     /// The maximum length that a status item can have without being dropped from
-    /// the menu bar by the system.
+    /// the menu bar of any screen.
+    ///
+    /// Each screen has its own menu bar, and the system drops any item whose
+    /// window is wider than half of the screen from that screen's menu bar.
     @MainActor
     static var maximumItemLength: CGFloat {
-        let width = NSScreen.screens.first?.frame.width ?? 1440
-        // The system drops items whose window is wider than half of the screen.
+        let width = NSScreen.screens.map { $0.frame.width }.min() ?? 1440
         // The window includes 16 points of padding, so leave a small margin.
         return max((width / 2).rounded(.down) - 20, 100)
+    }
+
+    /// The number of spacers that each section divider needs, so that, together
+    /// with the divider, they can push the hidden items off the widest screen.
+    @MainActor
+    static var requiredSpacerCount: Int {
+        let width = NSScreen.screens.map { $0.frame.width }.max() ?? 1440
+        let count = Int((width / maximumItemLength).rounded(.up)) - 1
+        return min(max(count, 1), maximumSpacerCount)
     }
 
     /// Converts a frame in AppKit screen coordinates to Core Graphics screen
@@ -188,7 +202,7 @@ final class HostedMenuBarRegistry: @unchecked Sendable {
                 guard record.isLaidOut else {
                     return false
                 }
-                if !includeSpacers && record.isOwnItem && record.title.hasSuffix(Self.spacerTitleSuffix) {
+                if !includeSpacers && record.isOwnItem && record.title.contains(Self.spacerTitleSuffix) {
                     return false
                 }
                 return true

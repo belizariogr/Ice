@@ -119,6 +119,14 @@ final class MenuBarItemManager: ObservableObject {
     /// system. See ``HostedMenuBar`` for more information.
     private var hostedRememberedItems = [MenuBarSection.Name: [MenuBarItem]]()
 
+    /// The minimum x coordinate of the leftmost visible item at the time the
+    /// frames of each section's items were remembered.
+    private var hostedRememberedAnchorX = [MenuBarSection.Name: CGFloat]()
+
+    /// The frames of the items of each section, remembered while the menu bar
+    /// was not changing, used to predict where the items appear when shown.
+    private var hostedRememberedFrames = [MenuBarSection.Name: [MenuBarItemInfo: CGRect]]()
+
     /// The task that rehides the sections after an item was temporarily shown.
     private var hostedTempShowTask: Task<Void, Never>?
 
@@ -1594,8 +1602,27 @@ extension MenuBarItemManager {
             }
         }
 
+        let anchorX = cache[.visible].map { $0.frame.minX }.min()
+
+        // Only remember frames while the menu bar is settled, as the items are
+        // still moving right after a section is shown.
+        let isSettled = !menuBarManager.hostedCurtain.isCovering &&
+            (hiddenControlItem?.frame.width ?? 0) < 40
+
+        func rememberFrames(for section: MenuBarSection.Name) {
+            guard isSettled else {
+                return
+            }
+            hostedRememberedAnchorX[section] = anchorX
+            hostedRememberedFrames[section] = Dictionary(
+                cache[section].map { ($0.info, $0.frame) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+
         if isHiddenSectionLaidOut {
             hostedRememberedItems[.hidden] = cache[.hidden]
+            rememberFrames(for: .hidden)
         } else {
             let remembered = rememberedItems(for: .hidden)
             seenInfos.formUnion(remembered.map { $0.info })
@@ -1605,6 +1632,7 @@ extension MenuBarItemManager {
         if isAlwaysHiddenSectionEnabled {
             if isAlwaysHiddenSectionLaidOut {
                 hostedRememberedItems[.alwaysHidden] = cache[.alwaysHidden]
+                rememberFrames(for: .alwaysHidden)
             } else {
                 cache[.alwaysHidden] = rememberedItems(for: .alwaysHidden) + cache[.alwaysHidden]
             }
@@ -1740,9 +1768,9 @@ extension MenuBarItemManager {
         }
     }
 
-    /// Ensures that each section divider has its spacer directly to its left,
-    /// and that the always-hidden section divider is to the left of the hidden
-    /// section divider.
+    /// Ensures that each section divider has its spacers lined up directly to its
+    /// left, and that the always-hidden section divider and its spacers are to the
+    /// left of the hidden section divider and its spacers.
     func arrangeHostedControlItems() async {
         guard
             HostedMenuBar.isActive,
@@ -1756,39 +1784,51 @@ extension MenuBarItemManager {
         let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden)
         let isAlwaysHiddenSectionEnabled = alwaysHiddenSection?.isEnabled == true
 
-        let hiddenInfo = MenuBarItemInfo.hiddenControlItem
-        let hiddenSpacerInfo = MenuBarItemInfo(namespace: .ice, title: hiddenSection.controlItem.spacerAutosaveName)
-        let alwaysHiddenInfo = MenuBarItemInfo.alwaysHiddenControlItem
-        let alwaysHiddenSpacerInfo = alwaysHiddenSection.map {
-            MenuBarItemInfo(namespace: .ice, title: $0.controlItem.spacerAutosaveName)
+        /// A section divider followed by its spacers, from right to left.
+        func chain(for section: MenuBarSection) -> [MenuBarItemInfo] {
+            let divider = MenuBarItemInfo(namespace: .ice, title: Self.controlItemTitle(for: section.name))
+            let spacers = section.controlItem.activeSpacerAutosaveNames.map {
+                MenuBarItemInfo(namespace: .ice, title: $0)
+            }
+            return [divider] + spacers
         }
 
-        func isArranged(_ records: [HostedMenuBarRegistry.Record]) -> Bool {
+        var chains = [chain(for: hiddenSection)]
+        if isAlwaysHiddenSectionEnabled, let alwaysHiddenSection {
+            chains.append(chain(for: alwaysHiddenSection))
+        }
+
+        /// Returns the first item of a chain that is not directly to the left of
+        /// the item before it, along with that item.
+        func firstMisplacedLink(in records: [HostedMenuBarRegistry.Record]) -> (item: MenuBarItemInfo, target: MenuBarItemInfo)? {
             let infos = records.map { $0.info }
-            guard
-                let hiddenIndex = infos.firstIndex(of: hiddenInfo),
-                let hiddenSpacerIndex = infos.firstIndex(of: hiddenSpacerInfo),
-                hiddenSpacerIndex + 1 == hiddenIndex
-            else {
-                return false
-            }
-            if
-                isAlwaysHiddenSectionEnabled,
-                let alwaysHiddenSpacerInfo
-            {
-                guard
-                    let alwaysHiddenIndex = infos.firstIndex(of: alwaysHiddenInfo),
-                    let alwaysHiddenSpacerIndex = infos.firstIndex(of: alwaysHiddenSpacerInfo),
-                    alwaysHiddenSpacerIndex + 1 == alwaysHiddenIndex,
-                    alwaysHiddenIndex < hiddenSpacerIndex
-                else {
-                    return false
+            // The always-hidden divider must be to the left of the hidden
+            // section's leftmost spacer.
+            if chains.count == 2, let leftmostHidden = chains[0].last {
+                let alwaysHiddenDivider = chains[1][0]
+                if
+                    let alwaysHiddenIndex = infos.firstIndex(of: alwaysHiddenDivider),
+                    let leftmostHiddenIndex = infos.firstIndex(of: leftmostHidden),
+                    alwaysHiddenIndex > leftmostHiddenIndex
+                {
+                    return (alwaysHiddenDivider, leftmostHidden)
                 }
             }
-            return true
+            for chain in chains {
+                for (target, item) in zip(chain, chain.dropFirst()) {
+                    guard
+                        let index = infos.firstIndex(of: item),
+                        let targetIndex = infos.firstIndex(of: target),
+                        index + 1 == targetIndex
+                    else {
+                        return (item, target)
+                    }
+                }
+            }
+            return nil
         }
 
-        guard await !isArranged(hostedLaidOutRecords()) else {
+        guard await firstMisplacedLink(in: hostedLaidOutRecords()) != nil else {
             return
         }
 
@@ -1824,34 +1864,22 @@ extension MenuBarItemManager {
         }
         try? await Task.sleep(for: .milliseconds(300))
 
+        let maximumMoves = chains.reduce(0) { $0 + $1.count } * 2
         await withHiddenCursor {
-            for _ in 1...2 {
-                let records = await hostedLaidOutRecords()
-                if isArranged(records) {
+            for _ in 0..<maximumMoves {
+                guard let link = await firstMisplacedLink(in: hostedLaidOutRecords()) else {
                     break
                 }
-                let infos = records.map { $0.info }
-                if
-                    isAlwaysHiddenSectionEnabled,
-                    let alwaysHiddenIndex = infos.firstIndex(of: alwaysHiddenInfo),
-                    let hiddenIndex = infos.firstIndex(of: hiddenInfo),
-                    alwaysHiddenIndex > hiddenIndex
-                {
-                    _ = await hostedDrag(alwaysHiddenInfo, toLeftOf: true, of: hiddenInfo)
-                }
-                _ = await hostedDrag(hiddenSpacerInfo, toLeftOf: true, of: hiddenInfo)
-                if
-                    isAlwaysHiddenSectionEnabled,
-                    let alwaysHiddenSpacerInfo
-                {
-                    _ = await hostedDrag(alwaysHiddenSpacerInfo, toLeftOf: true, of: alwaysHiddenInfo)
+                guard await hostedDrag(link.item, toLeftOf: true, of: link.target) else {
+                    Logger.itemManager.warning("Couldn't move \(link.item) to the left of \(link.target)")
+                    break
                 }
             }
         }
 
         reapplyControlItemLengths()
 
-        if await isArranged(hostedLaidOutRecords()) {
+        if await firstMisplacedLink(in: hostedLaidOutRecords()) == nil {
             Logger.itemManager.info("Hosted control items are arranged")
         } else {
             Logger.itemManager.error("Failed to arrange hosted control items")
@@ -1898,18 +1926,18 @@ extension MenuBarItemManager {
         }
 
         // Items that are placed directly to the left of a section divider need
-        // to go to the left of the divider's spacer instead.
+        // to go to the left of the divider's leftmost spacer instead.
         if isLeft {
             for section in menuBarManager.sections {
                 let controlItem = section.controlItem
                 guard
                     controlItem.isSectionDivider,
-                    controlItem.hasActiveSpacer,
+                    let leftmostSpacer = controlItem.activeSpacerAutosaveNames.last,
                     targetInfo == MenuBarItemInfo(namespace: .ice, title: Self.controlItemTitle(for: section.name))
                 else {
                     continue
                 }
-                targetInfo = MenuBarItemInfo(namespace: .ice, title: controlItem.spacerAutosaveName)
+                targetInfo = MenuBarItemInfo(namespace: .ice, title: leftmostSpacer)
             }
         } else if
             targetInfo == .hiddenControlItem || targetInfo == .alwaysHiddenControlItem
@@ -1950,7 +1978,7 @@ extension MenuBarItemManager {
     /// Reapplies the lengths of the control items and their spacers.
     private func reapplyControlItemLengths() {
         for section in appState?.menuBarManager.sections ?? [] {
-            section.controlItem.reapplyLengths()
+            section.controlItem.reapplyLengths(force: true)
         }
     }
 
@@ -1997,6 +2025,81 @@ extension MenuBarItemManager {
         await withHiddenCursor {
             await HostedMenuBar.click(at: point, with: mouseButton)
             try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Covers the menu bar while the given sections are shown or hidden, so that
+    /// their items simply appear or disappear. See ``HostedMenuBarCurtain``.
+    func coverHostedTransition(
+        revealing revealedSections: [MenuBarSection.Name],
+        hiding hiddenSections: [MenuBarSection.Name],
+        isSectionHiddenAfterwards: Bool,
+        with curtain: HostedMenuBarCurtain
+    ) {
+        guard
+            let appState,
+            !revealedSections.isEmpty || !hiddenSections.isEmpty
+        else {
+            return
+        }
+
+        let registry = HostedMenuBarRegistry.shared
+        let menuEndX: CGFloat? = nil
+
+        // The leftmost visible item doesn't move when other sections are shown
+        // or hidden, so the expected locations are computed relative to it.
+        guard
+            let anchorInfo = itemCache[.visible].min(by: { $0.frame.minX < $1.frame.minX })?.info,
+            let anchorX = registry.record(for: anchorInfo).flatMap({ $0.isLaidOut ? $0.frame.minX : nil })
+        else {
+            return
+        }
+
+        if !revealedSections.isEmpty {
+            var items = [HostedMenuBarCurtain.Item]()
+            for section in revealedSections {
+                guard let rememberedAnchorX = hostedRememberedAnchorX[section] else {
+                    continue
+                }
+                let offset = anchorX - rememberedAnchorX
+                let frames = hostedRememberedFrames[section, default: [:]]
+                for item in hostedRememberedItems[section, default: []] {
+                    guard
+                        let image = appState.imageCache.images[item.info],
+                        let frame = frames[item.info]
+                    else {
+                        continue
+                    }
+                    items.append(HostedMenuBarCurtain.Item(
+                        info: item.info,
+                        frame: frame.offsetBy(dx: offset, dy: 0),
+                        image: image
+                    ))
+                }
+            }
+            guard !items.isEmpty else {
+                return
+            }
+            curtain.cover(
+                .show(items),
+                anchorX: anchorX,
+                menuEndX: menuEndX,
+                isSectionHiddenAfterwards: isSectionHiddenAfterwards
+            )
+        } else {
+            let infos = Set(hiddenSections.flatMap { itemCache[$0] }.map { $0.info })
+            let frames = infos.compactMap { info in
+                registry.record(for: info).flatMap { $0.isLaidOut ? $0.frame : nil }
+            }
+            guard !frames.isEmpty else {
+                return
+            }
+            curtain.cover(
+                .hide(frames),
+                anchorX: anchorX,
+                menuEndX: menuEndX,
+                isSectionHiddenAfterwards: true
+            )
         }
     }
 
