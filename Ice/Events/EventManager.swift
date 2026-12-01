@@ -15,6 +15,10 @@ final class EventManager {
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
 
+    /// A Boolean value that indicates whether the user is dragging an item
+    /// in the menu bar.
+    private var isUserDraggingMenuBarItem = false
+
     // MARK: Monitors
 
     /// Monitor for mouse down events.
@@ -26,7 +30,8 @@ final class EventManager {
         }
         switch event.type {
         case .leftMouseDown:
-            handleShowOnClick()
+            appState?.menuBarManager.lastLeftMouseDownTime = event.timestamp
+            handleShowOnClick(with: event)
             handleSmartRehide(with: event)
         case .rightMouseDown:
             handleShowRightClickMenu()
@@ -145,18 +150,41 @@ extension EventManager {
 
     // MARK: Handle Show On Click
 
-    private func handleShowOnClick() {
+    private func handleShowOnClick(with event: NSEvent) {
         guard
             let appState,
-            appState.settingsManager.generalSettingsManager.showOnClick,
-            isMouseInsideEmptyMenuBarSpace
+            appState.settingsManager.generalSettingsManager.showOnClick
         else {
             return
         }
 
+        // Clicks on Ice's own items are handled by the items. Without this check,
+        // a click on the Ice icon could toggle the section twice. Expanded section
+        // dividers don't respond to clicks, and cover the empty menu bar space.
+        if
+            let window = event.window,
+            appState.menuBarManager.sections.contains(where: { section in
+                section.controlItem.window === window && section.controlItem.respondsToClicks
+            })
+        {
+            return
+        }
+
+        guard isMouseInsideEmptyMenuBarSpace else {
+            return
+        }
+
+        let mouseDownTime = event.timestamp
+
         Task {
             // Short delay helps the toggle action feel more natural.
             try? await Task.sleep(for: .milliseconds(50))
+
+            // The click may have been on a control item that already toggled
+            // the section.
+            guard appState.menuBarManager.claimShowOnClickToggle(mouseDownTime: mouseDownTime) else {
+                return
+            }
 
             if NSEvent.modifierFlags == .control {
                 handleShowRightClickMenu()
@@ -305,10 +333,23 @@ extension EventManager {
     // MARK: Handle Left Mouse Up
 
     private func handleLeftMouseUp() {
-        guard let appearanceManager = appState?.appearanceManager else {
+        guard let appState else {
             return
         }
-        appearanceManager.setIsDraggingMenuBarItem(false)
+        appState.appearanceManager.setIsDraggingMenuBarItem(false)
+
+        if HostedMenuBar.isActive && isUserDraggingMenuBarItem {
+            isUserDraggingMenuBarItem = false
+            // Dragging items in the menu bar resets the length of items with a
+            // length of zero, and can separate a section divider from its spacer.
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                for section in appState.menuBarManager.sections {
+                    section.controlItem.reapplyLengths(force: true)
+                }
+                await appState.itemManager.arrangeHostedControlItems()
+            }
+        }
     }
 
     // MARK: Handle Left Mouse Dragged
@@ -324,6 +365,10 @@ extension EventManager {
 
         // Notify each overlay panel that a menu bar item is being dragged.
         appState.appearanceManager.setIsDraggingMenuBarItem(true)
+
+        // Ice's own drags are posted with the event monitors stopped, so this is
+        // a drag by the user.
+        isUserDraggingMenuBarItem = true
 
         // Don't continue if the setting to show the sections is disabled.
         guard appState.settingsManager.advancedSettingsManager.showAllSectionsOnUserDrag else {
@@ -490,8 +535,38 @@ extension EventManager {
         else {
             return false
         }
+        if HostedMenuBar.isActive {
+            return isMouseInsideHostedMenuBarItem(at: mouseLocation)
+        }
         let menuBarItems = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: true)
         return menuBarItems.contains { $0.frame.contains(mouseLocation) }
+    }
+
+    /// Returns a Boolean value that indicates whether the given location is within
+    /// the bounds of a menu bar item, on systems where menu bar items are hosted
+    /// by the system.
+    ///
+    /// The positions of hosted items can change at any time (for example, when an
+    /// item changes its width), so this asks the system for the item at the location
+    /// instead of relying on previously discovered frames.
+    private func isMouseInsideHostedMenuBarItem(at mouseLocation: CGPoint) -> Bool {
+        // Ice's own items can't be queried through the Accessibility API from the
+        // main thread, so check them first. Expanded section dividers cover the
+        // empty space of the menu bar, so they don't count as items.
+        for section in appState?.menuBarManager.sections ?? [] {
+            let controlItem = section.controlItem
+            guard controlItem.isAddedToMenuBar else {
+                continue
+            }
+            let windows = [controlItem.window].compactMap { $0 } + controlItem.activeSpacerWindows
+            for window in windows {
+                let frame = HostedMenuBar.coreGraphicsFrame(fromAppKitFrame: window.frame)
+                if frame.contains(mouseLocation) {
+                    return frame.width < 100 && window === controlItem.window
+                }
+            }
+        }
+        return HostedMenuBar.isMenuBarItem(at: mouseLocation)
     }
 
     /// A Boolean value that indicates whether the mouse pointer is within

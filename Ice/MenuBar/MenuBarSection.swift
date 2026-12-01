@@ -129,6 +129,7 @@ final class MenuBarSection {
 
     /// Shows the section.
     func show() {
+        appState?.itemManager.endHostedTempShow()
         guard
             let appState,
             isHidden
@@ -190,6 +191,7 @@ final class MenuBarSection {
 
     /// Hides the section.
     func hide() {
+        appState?.itemManager.endHostedTempShow()
         guard
             let appState,
             !isHidden

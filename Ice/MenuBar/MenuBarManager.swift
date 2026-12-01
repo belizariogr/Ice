@@ -34,6 +34,41 @@ final class MenuBarManager: ObservableObject {
     /// The managed sections in the menu bar.
     private(set) var sections = [MenuBarSection]()
 
+    /// The reasons that all sections are currently forced to be shown.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBar`` for more information.
+    private var forcedShowReasons = Set<HostedForcedShowReason>()
+
+    /// The last time that the forced shown state of the sections changed.
+    private var lastForcedShowChangeDate = Date.distantPast
+
+    /// The curtain that covers the menu bar while sections are shown or hidden.
+    ///
+    /// This is only used on systems where menu bar items are hosted by the
+    /// system. See ``HostedMenuBarCurtain`` for more information.
+    let hostedCurtain = HostedMenuBarCurtain()
+
+    /// A Boolean value that indicates whether the curtain has already been
+    /// prepared for the current pass of the run loop.
+    private var isPreparingHostedCurtain = false
+
+    /// The time of the last left mouse down event that the app has observed,
+    /// in seconds since system startup.
+    var lastLeftMouseDownTime: TimeInterval?
+
+    /// The time of the last click on a control item that toggled a section,
+    /// in seconds since system startup.
+    private var lastControlItemToggleTime: TimeInterval?
+
+    /// The time of the last click in an empty area of the menu bar that toggled
+    /// a section, in seconds since system startup.
+    private var lastShowOnClickToggleTime: TimeInterval?
+
+    /// The time of the mouse down event of the last click in an empty area of
+    /// the menu bar that toggled a section, in seconds since system startup.
+    private var lastShowOnClickMouseDownTime: TimeInterval?
+
     /// The panel that contains the Ice Bar interface.
     let iceBarPanel: IceBarPanel
 
@@ -57,6 +92,7 @@ final class MenuBarManager: ObservableObject {
     func performSetup() {
         initializeSections()
         configureCancellables()
+        configureHostedCurtain()
         iceBarPanel.performSetup()
     }
 
@@ -147,6 +183,25 @@ final class MenuBarManager: ObservableObject {
                 self?.updateAverageColorInfo()
             }
             .store(in: &c)
+
+        // On systems where menu bar items are hosted by the system, apps whose
+        // items are all hidden can't be told apart from apps without items, so
+        // look for new items whenever a section is shown.
+        if HostedMenuBar.isActive {
+            Publishers.MergeMany(sections.map { $0.controlItem.$state })
+                .filter { $0 == .showItems }
+                .debounce(for: 0.6, scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let appState = self?.appState else {
+                        return
+                    }
+                    Task {
+                        await HostedMenuBarRegistry.shared.refreshInBackground(full: true)
+                        await appState.itemManager.cacheItemsIfNeeded()
+                    }
+                }
+                .store(in: &c)
+        }
 
         // Hide application menus when a section is shown (if applicable).
         Publishers.MergeMany(sections.map { $0.controlItem.$state })
@@ -411,6 +466,220 @@ struct MenuBarAverageColorInfo: Hashable {
 
     var color: CGColor
     var source: Source
+}
+
+// MARK: - Hosted Menu Bar Support
+
+/// Reasons that all menu bar sections can be forced to be shown on systems where
+/// menu bar items are hosted by the system.
+///
+/// On these systems, items that are hidden are not laid out at all, so they can't
+/// be discovered, captured, moved, or clicked. Ice temporarily shows all sections
+/// whenever it needs to do one of these things.
+enum HostedForcedShowReason: Hashable {
+    /// Ice is surveying the items in the menu bar.
+    case survey
+    /// Ice is arranging items in the menu bar.
+    case arrangingItems
+    /// An item is temporarily shown so that it can be interacted with.
+    case temporarilyShownItem
+}
+
+extension MenuBarManager {
+    /// A Boolean value that indicates whether all sections are currently forced
+    /// to be shown.
+    var isForcingSectionsShown: Bool {
+        !forcedShowReasons.isEmpty
+    }
+
+    /// Returns a Boolean value that indicates whether the sections are forced to
+    /// be shown for the given reason.
+    func isForcingSectionsShown(for reason: HostedForcedShowReason) -> Bool {
+        forcedShowReasons.contains(reason)
+    }
+
+    /// A Boolean value that indicates whether the sections are forced to be shown
+    /// in order to survey or arrange the items, which requires the spacers of
+    /// the section dividers to be laid out.
+    var isLayingOutSpacers: Bool {
+        forcedShowReasons.contains(.survey) || forcedShowReasons.contains(.arrangingItems)
+    }
+
+    /// Claims the toggle of a section for a click on a control item.
+    ///
+    /// A click on a control item can also be handled as a click in an empty area
+    /// of the menu bar (for example, when the location of the item can't be
+    /// determined), which would toggle the section a second time and undo the
+    /// first toggle. Only the first toggle for a click is allowed.
+    ///
+    /// - Returns: A Boolean value that indicates whether the caller should toggle
+    ///   the section.
+    func claimControlItemClickToggle() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if
+            let lastShowOnClickToggleTime,
+            let lastLeftMouseDownTime,
+            lastShowOnClickToggleTime >= lastLeftMouseDownTime - 0.05,
+            now - lastShowOnClickToggleTime < 1
+        {
+            // The section was already toggled for the current click.
+            return false
+        }
+        lastControlItemToggleTime = now
+        return true
+    }
+
+    /// Claims the toggle of a section for a click in an empty area of the menu bar.
+    ///
+    /// - Parameter mouseDownTime: The time of the click's mouse down event,
+    ///   in seconds since system startup.
+    /// - Returns: A Boolean value that indicates whether the caller should toggle
+    ///   the section.
+    func claimShowOnClickToggle(mouseDownTime: TimeInterval) -> Bool {
+        if
+            let lastControlItemToggleTime,
+            lastControlItemToggleTime >= mouseDownTime - 0.05
+        {
+            // A control item was clicked, and has already toggled the section.
+            return false
+        }
+        if
+            let lastShowOnClickMouseDownTime,
+            abs(mouseDownTime - lastShowOnClickMouseDownTime) < 0.25
+        {
+            // On systems where menu bar items are hosted by the system, a click
+            // can be received both from the system and from the app's own items.
+            return false
+        }
+        lastShowOnClickToggleTime = ProcessInfo.processInfo.systemUptime
+        lastShowOnClickMouseDownTime = mouseDownTime
+        return true
+    }
+
+    /// Adds or removes a reason for forcing all sections to be shown.
+    func setSectionsForcedShown(_ shown: Bool, reason: HostedForcedShowReason) {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        let wasForced = isForcingSectionsShown
+        let wasArranging = isLayingOutSpacers
+        if shown {
+            forcedShowReasons.insert(reason)
+        } else {
+            forcedShowReasons.remove(reason)
+        }
+        let isForced = isForcingSectionsShown
+        guard wasForced != isForced else {
+            if wasArranging != isLayingOutSpacers {
+                // The spacers are laid out while Ice surveys or arranges the
+                // items (see ControlItem), which doesn't change the hiding state.
+                for section in sections {
+                    section.controlItem.reapplyLengths()
+                }
+            }
+            return
+        }
+        lastForcedShowChangeDate = .now
+        for section in sections {
+            section.controlItem.isForcedShown = isForced
+        }
+    }
+
+    /// A Boolean value that indicates whether a section of Ice is hidden in the
+    /// menu bar, according to the hiding states that are being applied.
+    var isHostedSectionHidden: Bool {
+        sections.contains { section in
+            section.controlItem.isSectionDivider &&
+            section.isEnabled &&
+            section.controlItem.effectiveState == .hideItems
+        }
+    }
+
+    /// Starts covering the system's overflow indicator while sections are hidden.
+    private func configureHostedCurtain() {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        hostedCurtain.onOverflowIndicatorClick = { [weak self] in
+            self?.section(withName: .hidden)?.show()
+        }
+        Timer.publish(every: 0.7, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                hostedCurtain.updateOverflowIndicatorCovers(isSectionHidden: isHostedSectionHidden)
+                // Keep the layouts of the displays current, so that a transition
+                // can be covered as soon as it starts.
+                if !hostedCurtain.isCovering {
+                    Task {
+                        await self.hostedCurtain.refreshLayouts()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Called by a section divider right before it applies the lengths for a new
+    /// hiding state, so that the transition can be covered by the curtain.
+    func hostedSectionDividerWillApplyLengths() {
+        guard
+            HostedMenuBar.isActive,
+            !isPreparingHostedCurtain,
+            // Covering a rearrangement would hide the moves that it waits for.
+            !isForcingSectionsShown(for: .arrangingItems),
+            let appState
+        else {
+            return
+        }
+        // All dividers that change in this pass apply their lengths in the same
+        // pass, so prepare the curtain once, for all of them.
+        isPreparingHostedCurtain = true
+        DispatchQueue.main.async { [weak self] in
+            self?.isPreparingHostedCurtain = false
+        }
+
+        var revealed = [MenuBarSection.Name]()
+        var hidden = [MenuBarSection.Name]()
+        for section in sections where section.controlItem.isSectionDivider && section.isEnabled {
+            let controlItem = section.controlItem
+            guard let previousState = controlItem.appliedLengthState else {
+                continue
+            }
+            switch (previousState, controlItem.effectiveState) {
+            case (.hideItems, .showItems): revealed.append(section.name)
+            case (.showItems, .hideItems): hidden.append(section.name)
+            default: break
+            }
+        }
+        appState.itemManager.coverHostedTransition(
+            revealing: revealed,
+            hiding: hidden,
+            isSectionHiddenAfterwards: isHostedSectionHidden,
+            with: hostedCurtain
+        )
+    }
+
+    /// Forces all sections to be shown for the given reason, and waits for the
+    /// system to lay out the items.
+    ///
+    /// - Parameters:
+    ///   - reason: The reason for showing the sections.
+    ///   - discoverHiddenItems: A Boolean value that indicates whether to query
+    ///     every app for items, including apps whose items were all hidden.
+    func forceSectionsShownAndWait(reason: HostedForcedShowReason, discoverHiddenItems: Bool = false) async {
+        setSectionsForcedShown(true, reason: reason)
+        let elapsed = Date.now.timeIntervalSince(lastForcedShowChangeDate)
+        // The control items collapse with an animation after a short delay (see
+        // ControlItem.applyLengths). Discovering hidden items requires every
+        // item to be laid out, so allow more time for the system to finish.
+        let settleTime: TimeInterval = discoverHiddenItems ? 1.0 : 0.8
+        if elapsed < settleTime {
+            try? await Task.sleep(for: .seconds(settleTime - elapsed))
+        }
+        await HostedMenuBarRegistry.shared.refreshInBackground(full: discoverHiddenItems)
+    }
 }
 
 // MARK: - Logger

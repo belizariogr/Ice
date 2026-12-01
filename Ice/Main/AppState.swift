@@ -189,6 +189,15 @@ final class AppState: ObservableObject {
         imageCache.performSetup()
         updatesManager.performSetup()
         userNotificationManager.performSetup()
+
+        if HostedMenuBar.isActive {
+            // Hidden items can only be discovered while they are laid out in the
+            // menu bar, so briefly show everything after launch.
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                await itemManager.surveyHostedItems()
+            }
+        }
     }
 
     /// Assigns the app delegate to the app state.

@@ -18,6 +18,21 @@ struct MenuBarLayoutSettingsPane: View {
                 header
                 layoutBars
             }
+            .onAppear {
+                surveyHostedItemsIfNeeded()
+            }
+        }
+    }
+
+    /// On systems where menu bar items are hosted by the system, hidden items
+    /// are not laid out, so they can only be discovered and captured while
+    /// they are shown. Briefly show all sections to refresh the layout.
+    private func surveyHostedItemsIfNeeded() {
+        guard HostedMenuBar.isActive else {
+            return
+        }
+        Task {
+            await appState.itemManager.surveyHostedItems()
         }
     }
 
