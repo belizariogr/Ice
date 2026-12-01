@@ -18,6 +18,13 @@ import QuartzCore
 /// with an image of the expected result, and removes the cover once the menu bar
 /// matches it. As a result, hidden items simply appear and disappear in place.
 ///
+/// **Displays.** Each display has its own menu bar, which the system lays out
+/// separately: the displays differ in width, a display can have a notch, each
+/// display shows the menus of its own application, and an item that fits on one
+/// display can be dropped from another. The curtain therefore keeps its state
+/// per display, using the layout that the system reports for each display, and
+/// an image of the items of each display, remembered while they were shown.
+///
 /// **Overflow indicator.** The items that Ice hides are pushed into the system's
 /// overflow, and the system may show its own button for revealing them, which
 /// doesn't know about Ice's sections. While a section is hidden, Ice covers that
@@ -25,23 +32,88 @@ import QuartzCore
 /// request to show the hidden section.
 @MainActor
 final class HostedMenuBarCurtain {
-    /// An item to draw on the curtain.
-    struct Item {
-        /// The info of the item.
-        let info: MenuBarItemInfo
-        /// The expected frame of the item on the main display, in Core Graphics
-        /// screen coordinates.
+    /// An item that the system has laid out in the menu bar of a display.
+    struct LaidOutItem: Sendable {
+        /// The frame of the item, in Core Graphics screen coordinates.
         let frame: CGRect
-        /// The image of the item.
-        let image: CGImage
+        /// The process identifier of the item's owner.
+        let ownerPID: pid_t
     }
 
-    /// A transition that the curtain covers.
-    enum Transition {
-        /// The given items will appear at the given frames.
-        case show([Item])
-        /// The items with the given frames will disappear.
-        case hide([CGRect])
+    /// The layout of the menu bar of a display, as reported by the system.
+    struct DisplayLayout: Sendable {
+        /// The identifier of the display.
+        let displayID: CGDirectDisplayID
+        /// The maximum x coordinate of the application menus on the display.
+        let menuEndX: CGFloat?
+        /// The items that are laid out on the display, sorted from left to right.
+        let items: [LaidOutItem]
+
+        /// The index of the hidden section's divider, if it is laid out.
+        ///
+        /// - Parameter trailingOwnItemCount: The number of Ice's items to the right
+        ///   of the divider (the Ice icon, if it is shown).
+        func dividerIndex(trailingOwnItemCount: Int) -> Int? {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownIndices = items.indices.filter { items[$0].ownerPID == ownPID }
+            let index = ownIndices.count - 1 - trailingOwnItemCount
+            return ownIndices.indices.contains(index) ? ownIndices[index] : nil
+        }
+
+        /// The minimum x coordinate of the leftmost item that stays visible when
+        /// the hidden section is shown or hidden.
+        func anchorX(trailingOwnItemCount: Int) -> CGFloat? {
+            guard let dividerIndex = dividerIndex(trailingOwnItemCount: trailingOwnItemCount) else {
+                // When the divider doesn't fit on the display, neither does any
+                // item to its left, so all of the laid out items are visible.
+                return items.first?.frame.minX
+            }
+            let next = dividerIndex + 1
+            return items.indices.contains(next) ? items[next].frame.minX : items[dividerIndex].frame.maxX
+        }
+
+        /// The minimum x coordinate of the leftmost item of the shown sections, if
+        /// the divider is collapsed and any of the items are laid out.
+        func shownItemsMinX(trailingOwnItemCount: Int) -> CGFloat? {
+            guard
+                let dividerIndex = dividerIndex(trailingOwnItemCount: trailingOwnItemCount),
+                items[dividerIndex].frame.width < 40
+            else {
+                return nil
+            }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            var minX: CGFloat?
+            for item in items[..<dividerIndex].reversed() {
+                if item.ownerPID == ownPID {
+                    // An expanded divider of another section hides the items to
+                    // its left.
+                    if item.frame.width >= 40 {
+                        break
+                    }
+                    continue
+                }
+                minX = item.frame.minX
+            }
+            return minX
+        }
+    }
+
+    /// An image of the items of a display while they were shown.
+    private struct Strip {
+        /// The image, which ends at the anchor of the display.
+        let image: CGImage
+        /// The width of the image, in points.
+        let width: CGFloat
+        /// The frames of the items on the display when the image was captured.
+        let itemFrames: [CGRect]
+        /// The time when the image was captured.
+        let date: Date
+    }
+
+    /// Identifies a remembered strip.
+    private struct StripKey: Hashable {
+        let displayID: CGDirectDisplayID
+        let includesAlwaysHiddenSection: Bool
     }
 
     // MARK: Panel
@@ -109,20 +181,54 @@ final class HostedMenuBarCurtain {
         let frame: CGRect
         let image: CGImage
 
+        /// The menu bar window, which only contains the background of the menu
+        /// bar, without the items.
+        private let backgroundWindowID: CGWindowID
+
         var scale: CGFloat {
             CGFloat(image.width) / max(frame.width, 1)
         }
 
         init?(displayID: CGDirectDisplayID) {
-            guard
-                let window = WindowInfo.getMenuBarWindow(for: displayID),
-                let image = ScreenCapture.captureWindow(window.windowID, option: [.boundsIgnoreFraming, .bestResolution])
-            else {
+            // The menu bar window only contains the background of the menu bar.
+            // The items are drawn by the system's agent in a separate window for
+            // each display, as they look on that display (for example, dimmed on
+            // inactive displays), so the two are captured together.
+            guard let window = WindowInfo.getMenuBarWindow(for: displayID) else {
+                return nil
+            }
+            var windowIDs = [window.windowID]
+            if let itemsWindow = HostedMenuBar.menuBarAgentLayerWindow(for: displayID) {
+                windowIDs.insert(itemsWindow.windowID, at: 0)
+            }
+            guard let image = ScreenCapture.captureWindows(
+                windowIDs,
+                screenBounds: window.frame,
+                option: [.boundsIgnoreFraming, .bestResolution]
+            ) else {
                 return nil
             }
             self.displayID = displayID
             self.frame = window.frame
             self.image = image
+            self.backgroundWindowID = window.windowID
+        }
+
+        /// Returns an image of the background of the menu bar within the given
+        /// frame, without the items, matching the captured image.
+        func background(in rect: CGRect) -> CGImage? {
+            guard
+                let background = ScreenCapture.captureWindows(
+                    [backgroundWindowID],
+                    screenBounds: frame,
+                    option: [.boundsIgnoreFraming, .bestResolution]
+                ),
+                background.width == image.width,
+                background.height == image.height
+            else {
+                return nil
+            }
+            return background.cropping(to: pixelRect(for: rect))
         }
 
         /// Returns the given frame, in Core Graphics screen coordinates, converted
@@ -147,7 +253,10 @@ final class HostedMenuBarCurtain {
             guard let cropped = image.cropping(to: pixelRect) else {
                 return nil
             }
-            return erased.isEmpty ? cropped : HostedMenuBarCurtain.erasing(erased, in: cropped)
+            guard !erased.isEmpty else {
+                return cropped
+            }
+            return HostedMenuBarCurtain.erasing(erased, in: cropped, background: background(in: rect))
         }
     }
 
@@ -165,9 +274,14 @@ final class HostedMenuBarCurtain {
     /// The frames that the current transition panels cover, keyed by display.
     private var coveredRegions = [CGDirectDisplayID: CGRect]()
 
-    /// The frames of the items that change in the current transition, on the
-    /// main display.
-    private var changedFrames = [CGRect]()
+    /// The most recent layout of the menu bar of each display.
+    private var layouts = [CGDirectDisplayID: DisplayLayout]()
+
+    /// A Boolean value that indicates whether the layouts are being refreshed.
+    private var isRefreshingLayouts = false
+
+    /// Images of the items of each display, remembered while they were shown.
+    private var strips = [StripKey: Strip]()
 
     /// The task that removes the transition panels once the menu bar has settled.
     private var removalTask: Task<Void, Never>?
@@ -184,56 +298,249 @@ final class HostedMenuBarCurtain {
         !panels.isEmpty
     }
 
-    // MARK: Transitions
+    // MARK: Layouts
 
-    /// Covers the menu bar for the given transition.
+    /// Refreshes the layouts of the menu bars of the displays in the background.
+    func refreshLayouts() async {
+        guard !isRefreshingLayouts else {
+            return
+        }
+        isRefreshingLayouts = true
+        defer {
+            isRefreshingLayouts = false
+        }
+        let layouts = await Task.detached(priority: .userInitiated) {
+            Self.queryDisplayLayouts()
+        }.value
+        self.layouts = Dictionary(layouts.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Returns the layout of the menu bar of each display, as reported by the
+    /// system.
+    ///
+    /// The system's agent has a window for each display, with an element for each
+    /// item that is laid out on that display. This must not be called from the
+    /// main thread, as the elements of Ice's own items are queried from Ice.
+    private nonisolated static func queryDisplayLayouts() -> [DisplayLayout] {
+        guard let agent = NSRunningApplication.runningApplications(
+            withBundleIdentifier: HostedMenuBar.menuBarAgentBundleIdentifier
+        ).first else {
+            return []
+        }
+        let agentPID = agent.processIdentifier
+        let application = AXUIElementCreateApplication(agentPID)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+
+        func children(of element: AXUIElement) -> [AXUIElement] {
+            var value: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
+            return value as? [AXUIElement] ?? []
+        }
+
+        var layouts = [DisplayLayout]()
+        for window in children(of: application) {
+            var role: CFTypeRef?
+            AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role)
+            guard
+                (role as? String) == kAXWindowRole,
+                let windowFrame = axFrame(of: window)
+            else {
+                continue
+            }
+            var displayID = CGDirectDisplayID(0)
+            var count: UInt32 = 0
+            let center = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+            guard
+                CGGetDisplaysWithPoint(center, 1, &displayID, &count) == .success,
+                count > 0
+            else {
+                continue
+            }
+            var items = [LaidOutItem]()
+            for element in children(of: window) {
+                var identifier: CFTypeRef?
+                AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &identifier)
+                guard
+                    (identifier as? String) != "menu-bar-overflow-indicator",
+                    let frame = axFrame(of: element),
+                    frame.width > 0
+                else {
+                    continue
+                }
+                // The element contains the item's own element, which belongs to
+                // the item's owner, or one of the agent's own elements.
+                var ownerPID = agentPID
+                if let child = children(of: element).first {
+                    AXUIElementGetPid(child, &ownerPID)
+                }
+                items.append(LaidOutItem(frame: frame, ownerPID: ownerPID))
+            }
+            items.sort { $0.frame.minX < $1.frame.minX }
+            let bounds = CGDisplayBounds(displayID)
+            layouts.append(DisplayLayout(
+                displayID: displayID,
+                menuEndX: applicationMenuMaxX(for: bounds),
+                items: items
+            ))
+        }
+        return layouts
+    }
+
+    /// Returns the minimum x coordinate where items can be laid out on the given
+    /// screen, to the right of the application menus and the notch.
+    private func itemAreaMinX(on screen: NSScreen, layout: DisplayLayout) -> CGFloat {
+        let bounds = CGDisplayBounds(screen.displayID)
+        var minX = layout.menuEndX ?? bounds.minX
+        if screen.auxiliaryTopLeftArea != nil, let rightArea = screen.auxiliaryTopRightArea {
+            minX = max(minX, rightArea.minX)
+        }
+        return max(minX, bounds.minX) + 4
+    }
+
+    /// Remembers how the items of each display look while the hidden section is
+    /// shown, so that they can be shown in place the next time.
     ///
     /// - Parameters:
-    ///   - transition: The transition to cover.
-    ///   - anchorX: The minimum x coordinate of the leftmost item that is not
-    ///     affected by the transition, on the main display.
-    ///   - menuEndX: The maximum x coordinate of the application menus, on the
-    ///     main display, if known.
-    func cover(_ transition: Transition, anchorX: CGFloat, menuEndX: CGFloat?, isSectionHiddenAfterwards: Bool) {
-        isSectionHiddenAfterTransition = isSectionHiddenAfterwards
-        guard let mainDisplayBounds = NSScreen.screens.first.map({ CGDisplayBounds($0.displayID) }) else {
+    ///   - trailingOwnItemCount: The number of Ice's items to the right of the
+    ///     hidden section's divider.
+    ///   - includesAlwaysHiddenSection: A Boolean value that indicates whether
+    ///     the always-hidden section is also shown.
+    ///   - showsSectionDividers: A Boolean value that indicates whether the
+    ///     section dividers are drawn in the menu bar. If they aren't, Ice's own
+    ///     items are left out of the image, as they only take up space.
+    func rememberShownItems(
+        trailingOwnItemCount: Int,
+        includesAlwaysHiddenSection: Bool,
+        showsSectionDividers: Bool
+    ) async {
+        // The items keep moving for a while after they are shown, so wait for
+        // the layouts to stop changing.
+        var previousFrames: [CGDirectDisplayID: [CGRect]]?
+        var isStable = false
+        for _ in 0..<8 {
+            guard !isCovering else {
+                return
+            }
+            let layouts = await Task.detached(priority: .userInitiated) {
+                Self.queryDisplayLayouts()
+            }.value
+            self.layouts = Dictionary(layouts.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first })
+            let frames = self.layouts.mapValues { $0.items.map { $0.frame } }
+            if frames == previousFrames {
+                isStable = true
+                break
+            }
+            previousFrames = frames
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        guard isStable, !isCovering else {
             return
         }
-
-        let frames: [CGRect] = switch transition {
-        case .show(let items): items.map { $0.frame }
-        case .hide(let frames): frames
-        }
-        guard let minItemX = frames.map({ $0.minX }).min(), minItemX < anchorX else {
-            return
-        }
-        changedFrames = frames
-
-        // Items slide across the whole space between the application menus and
-        // the visible items while the system animates, so cover all of it. Each
-        // display shows the same items in the same order, at the same distances
-        // from the right edge of the screen, and the same application menus.
-        let menuEnd = menuEndX ?? Self.applicationMenuMaxX(for: mainDisplayBounds) ?? mainDisplayBounds.minX
-        let leftInset = min(menuEnd - mainDisplayBounds.minX, minItemX - mainDisplayBounds.minX - 12) + 4
-        let rightInset = mainDisplayBounds.maxX - anchorX
         let indicatorFrames = Self.overflowIndicatorFrames()
+        for screen in NSScreen.screens {
+            let displayID = screen.displayID
+            let key = StripKey(displayID: displayID, includesAlwaysHiddenSection: includesAlwaysHiddenSection)
+            guard
+                let layout = layouts[displayID],
+                let anchorX = layout.anchorX(trailingOwnItemCount: trailingOwnItemCount),
+                let itemsMinX = layout.shownItemsMinX(trailingOwnItemCount: trailingOwnItemCount)
+            else {
+                continue
+            }
+            let minX = max(itemsMinX - 4, itemAreaMinX(on: screen, layout: layout))
+            let itemFrames = layout.items.map { $0.frame }
+            guard anchorX - minX > 4 else {
+                continue
+            }
+            var erasedFrames = indicatorFrames
+            if !showsSectionDividers {
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                erasedFrames += layout.items.lazy
+                    .filter { $0.ownerPID == ownPID && $0.frame.maxX <= anchorX }
+                    .map { $0.frame }
+            }
+            // Items can change how they look without moving, so the image is
+            // captured again after a while even if nothing has moved.
+            if
+                let strip = strips[key],
+                strip.itemFrames == itemFrames,
+                Date.now.timeIntervalSince(strip.date) < 30
+            {
+                continue
+            }
+            // The system reports the final frames of the items right away, while
+            // it is still animating them, so wait for the image to stop changing.
+            var previousImage: CGImage?
+            for _ in 0..<10 {
+                guard
+                    !isCovering,
+                    let capture = MenuBarCapture(displayID: displayID)
+                else {
+                    return
+                }
+                let rect = CGRect(x: minX, y: capture.frame.minY, width: anchorX - minX, height: capture.frame.height)
+                guard let image = capture.image(in: rect, erasing: erasedFrames) else {
+                    break
+                }
+                if let previousImage, Self.maximumColumnDifference(previousImage, image) < 0.01 {
+                    strips[key] = Strip(image: image, width: rect.width, itemFrames: itemFrames, date: .now)
+                    break
+                }
+                previousImage = image
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+
+    // MARK: Transitions
+
+    /// Covers the menu bar of each display while the hidden items are shown or
+    /// hidden.
+    ///
+    /// - Parameters:
+    ///   - isShowing: A Boolean value that indicates whether the items are shown.
+    ///   - trailingOwnItemCount: The number of Ice's items to the right of the
+    ///     hidden section's divider.
+    ///   - includesAlwaysHiddenSection: A Boolean value that indicates whether
+    ///     the always-hidden section is shown along with the hidden section.
+    ///   - isSectionHiddenAfterwards: A Boolean value that indicates whether a
+    ///     section is hidden once the transition completes.
+    func cover(
+        isShowing: Bool,
+        trailingOwnItemCount: Int,
+        includesAlwaysHiddenSection: Bool,
+        isSectionHiddenAfterwards: Bool
+    ) {
+        isSectionHiddenAfterTransition = isSectionHiddenAfterwards
+        let indicatorFrames = Self.overflowIndicatorFrames()
+        var isCoveringAnyDisplay = false
 
         for screen in NSScreen.screens {
             let displayID = screen.displayID
-            guard let capture = MenuBarCapture(displayID: displayID) else {
+            let key = StripKey(displayID: displayID, includesAlwaysHiddenSection: includesAlwaysHiddenSection)
+            guard
+                let layout = layouts[displayID],
+                let capture = MenuBarCapture(displayID: displayID)
+            else {
                 continue
             }
-            let barFrame = capture.frame
-            let xOffset = barFrame.maxX - mainDisplayBounds.maxX
-            let region = CGRect(
-                x: barFrame.minX + max(leftInset, 0),
-                y: barFrame.minY,
-                width: (barFrame.maxX - rightInset) - (barFrame.minX + max(leftInset, 0)),
-                height: barFrame.height
-            )
-            guard region.width > 0 else {
+
+            // The visible items don't move, so a transition that interrupts
+            // another one keeps its anchor.
+            let existingRegion = coveredRegions[displayID]
+            guard let anchorX = existingRegion?.maxX ?? layout.anchorX(trailingOwnItemCount: trailingOwnItemCount) else {
                 continue
             }
+
+            // Items slide across the whole space between the application menus
+            // (or the notch) and the visible items while the system animates, so
+            // cover all of it.
+            let minX = itemAreaMinX(on: screen, layout: layout)
+            let region = CGRect(x: minX, y: capture.frame.minY, width: anchorX - minX, height: capture.frame.height)
+            guard region.width > 8 else {
+                continue
+            }
+            let strip = strips[key]
 
             // What the user currently sees: the image on the existing curtain, if
             // it covers the same region, or the menu bar itself.
@@ -241,41 +548,54 @@ final class HostedMenuBarCurtain {
             let startImage: CGImage
             if
                 let existingPanel,
-                coveredRegions[displayID] == region,
+                existingRegion == region,
                 let displayedImage = existingPanel.displayedImage
             {
                 startImage = displayedImage
+            } else if isShowing && strip == nil {
+                // Nothing is known about how the items look on this display.
+                continue
             } else if let image = capture.image(in: region, erasing: indicatorFrames) {
                 startImage = image
             } else {
                 continue
             }
 
+            // The covered part of the menu bar without any items.
+            let background = capture.background(in: region).flatMap { background in
+                background.width == startImage.width && background.height == startImage.height ? background : nil
+            }
+
             let targetImage: CGImage?
-            switch transition {
-            case .show(let items):
-                targetImage = Self.drawing(
-                    items.map { Item(info: $0.info, frame: $0.frame.offsetBy(dx: xOffset, dy: 0), image: $0.image) },
-                    onto: startImage,
-                    region: region,
-                    scale: capture.scale,
-                    isActiveDisplay: screen == NSScreen.main
-                )
-            case .hide(let frames):
-                // The items disappear from a blank part of the menu bar.
-                let erased = frames.map { frame in
-                    CGRect(
-                        x: (frame.minX + xOffset - region.minX - 2) * capture.scale,
-                        y: 0,
-                        width: (frame.width + 4) * capture.scale,
-                        height: CGFloat(startImage.height)
-                    ).integral
+            if isShowing {
+                guard let strip else {
+                    continue
                 }
-                targetImage = Self.erasing(erased, in: startImage)
+                // The items are drawn over the background, ending at the anchor.
+                targetImage = Self.drawing(
+                    strip.image,
+                    onto: background ?? startImage,
+                    atX: (anchorX - strip.width - region.minX) * capture.scale
+                )
+            } else {
+                // Once the items are hidden, nothing is left in the covered part
+                // of the menu bar but its background.
+                if let background {
+                    targetImage = background
+                } else {
+                    targetImage = Self.approximatelyErasingItems(
+                        in: startImage,
+                        region: region,
+                        anchorX: anchorX,
+                        itemsMinX: layout.shownItemsMinX(trailingOwnItemCount: trailingOwnItemCount),
+                        stripWidth: strip?.width,
+                        scale: capture.scale
+                    )
+                }
             }
 
             let panel: Panel
-            if let existingPanel, coveredRegions[displayID] == region {
+            if let existingPanel, existingRegion == region {
                 panel = existingPanel
             } else {
                 existingPanel?.orderOut(nil)
@@ -288,8 +608,12 @@ final class HostedMenuBarCurtain {
             if let targetImage {
                 panel.show(targetImage, fadeDuration: itemFadeDuration)
             }
+            isCoveringAnyDisplay = true
         }
 
+        guard isCoveringAnyDisplay else {
+            return
+        }
         // The transition panels also cover the overflow indicators.
         removeIndicatorPanels()
         scheduleRemoval()
@@ -369,6 +693,31 @@ final class HostedMenuBarCurtain {
             return
         }
         uncover()
+        await refreshLayouts()
+    }
+
+    /// Returns the given image of the covered part of a menu bar with the items
+    /// to the left of the anchor erased, approximating the background.
+    private static func approximatelyErasingItems(
+        in image: CGImage,
+        region: CGRect,
+        anchorX: CGFloat,
+        itemsMinX: CGFloat?,
+        stripWidth: CGFloat?,
+        scale: CGFloat
+    ) -> CGImage? {
+        var minX = itemsMinX.map { $0 - 4 } ?? anchorX
+        if let stripWidth {
+            minX = min(minX, anchorX - stripWidth)
+        }
+        minX = max(minX, region.minX + 1)
+        let erased = CGRect(
+            x: (minX - region.minX) * scale,
+            y: 0,
+            width: (anchorX - minX) * scale,
+            height: CGFloat(image.height)
+        ).integral
+        return erasing([erased], in: image, background: nil)
     }
 
     // MARK: Overflow Indicator
@@ -390,9 +739,11 @@ final class HostedMenuBarCurtain {
         guard force || !isCovering else {
             return
         }
+        // The system can report the same indicator more than once.
+        var seenFrames = Set<String>()
         let coverFrames = Self.overflowIndicatorFrames().compactMap { frame in
             coverFrame(for: CGRect(x: frame.minX - 2, y: frame.minY, width: frame.width + 4, height: frame.height))
-        }
+        }.filter { seenFrames.insert(NSStringFromRect($0)).inserted }
         let existingFrames = indicatorPanels.map { Self.coreGraphicsFrame(for: $0.frame) }
         guard Set(existingFrames.map(NSStringFromRect)) != Set(coverFrames.map(NSStringFromRect)) else {
             return
@@ -505,7 +856,7 @@ final class HostedMenuBarCurtain {
 
     /// Returns the maximum x coordinate of the application menus in the menu bar
     /// of the display with the given bounds.
-    private static func applicationMenuMaxX(for displayBounds: CGRect) -> CGFloat? {
+    private nonisolated static func applicationMenuMaxX(for displayBounds: CGRect) -> CGFloat? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.1)
         var menuBar: AXUIElement?
@@ -527,38 +878,111 @@ final class HostedMenuBarCurtain {
 
     // MARK: Image Helpers
 
-    /// Returns an RGBA bitmap of the given image.
-    private nonisolated static func bitmap(of image: CGImage) -> (context: CGContext, data: UnsafeMutablePointer<UInt8>)? {
+    /// The RGBA pixels of an image, in memory that the bitmap owns.
+    private struct Bitmap {
+        let width: Int
+        let height: Int
+        var pixels: [UInt8]
+
+        private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        private static let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+
+        init?(_ image: CGImage) {
+            let width = image.width
+            let height = image.height
+            guard width > 0, height > 0 else {
+                return nil
+            }
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let isDrawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(
+                    data: buffer.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: Self.colorSpace,
+                    bitmapInfo: Self.bitmapInfo
+                ) else {
+                    return false
+                }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            guard isDrawn else {
+                return nil
+            }
+            self.width = width
+            self.height = height
+            self.pixels = pixels
+        }
+
+        func makeImage() -> CGImage? {
+            guard let provider = CGDataProvider(data: Data(pixels) as CFData) else {
+                return nil
+            }
+            return CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: Self.colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: Self.bitmapInfo),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
+        }
+    }
+
+    /// Returns a copy of the given image with the given rectangles, in pixel
+    /// coordinates, replaced by the background of the menu bar.
+    ///
+    /// - Parameters:
+    ///   - rects: The rectangles to erase, spanning the full height of the image.
+    ///   - image: The image to erase the rectangles from.
+    ///   - background: An image of the background of the menu bar, without the
+    ///     items, of the same size as `image`. If it is `nil`, the rectangles are
+    ///     filled with an approximation of the background.
+    nonisolated static func erasing(_ rects: [CGRect], in image: CGImage, background: CGImage?) -> CGImage? {
         guard
+            let background,
+            background.width == image.width,
+            background.height == image.height,
             let context = CGContext(
                 data: nil,
                 width: image.width,
                 height: image.height,
                 bitsPerComponent: 8,
-                bytesPerRow: image.width * 4,
+                bytesPerRow: 0,
                 space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ),
-            let data = context.data?.assumingMemoryBound(to: UInt8.self)
+            )
         else {
-            return nil
+            return approximatelyErasing(rects, in: image)
         }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return (context, data)
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.draw(image, in: bounds)
+        context.clip(to: rects.map { CGRect(x: $0.minX, y: 0, width: $0.width, height: bounds.height) })
+        context.setBlendMode(.copy)
+        context.draw(background, in: bounds)
+        return context.makeImage()
     }
 
     /// Returns a copy of the given image with the given rectangles, in pixel
-    /// coordinates, replaced by the background around them.
+    /// coordinates, replaced by an approximation of the background around them.
     ///
     /// The background of the menu bar is a heavily blurred wallpaper, so each row
     /// of a rectangle is filled with a gradient between the pixels on its left and
     /// right edges.
-    nonisolated static func erasing(_ rects: [CGRect], in image: CGImage) -> CGImage? {
-        guard let (context, data) = bitmap(of: image) else {
+    private nonisolated static func approximatelyErasing(_ rects: [CGRect], in image: CGImage) -> CGImage? {
+        guard var bitmap = Bitmap(image) else {
             return nil
         }
-        let width = image.width
-        let height = image.height
+        let width = bitmap.width
+        let height = bitmap.height
         for rect in rects {
             let minX = max(Int(rect.minX), 0)
             let maxX = min(Int(rect.maxX), width)
@@ -575,14 +999,14 @@ final class HostedMenuBarCurtain {
                 for x in minX..<maxX {
                     let t = Double(x - minX + 1) / Double(maxX - minX + 1)
                     for c in 0..<4 {
-                        let left = Double(data[row + leftX * 4 + c])
-                        let right = Double(data[row + rightX * 4 + c])
-                        data[row + x * 4 + c] = UInt8((left + (right - left) * t).rounded())
+                        let left = Double(bitmap.pixels[row + leftX * 4 + c])
+                        let right = Double(bitmap.pixels[row + rightX * 4 + c])
+                        bitmap.pixels[row + x * 4 + c] = UInt8((left + (right - left) * t).rounded())
                     }
                 }
             }
         }
-        return context.makeImage()
+        return bitmap.makeImage()
     }
 
     /// Returns the largest average difference between the corresponding columns of
@@ -591,60 +1015,55 @@ final class HostedMenuBarCurtain {
         guard
             a.width == b.width,
             a.height == b.height,
-            let (contextA, dataA) = bitmap(of: a),
-            let (contextB, dataB) = bitmap(of: b)
+            let bitmapA = Bitmap(a),
+            let bitmapB = Bitmap(b)
         else {
             return 1
         }
-        // The contexts own the memory that the data points to.
-        defer {
-            withExtendedLifetime(contextA) { }
-            withExtendedLifetime(contextB) { }
-        }
-        let width = a.width
-        let height = a.height
+        let width = bitmapA.width
+        let height = bitmapA.height
         let stripWidth = 6
         var maximum = 0.0
-        var x = 0
-        while x < width {
-            let end = min(x + stripWidth, width)
-            var total = 0.0
-            for y in 0..<height {
-                let row = y * width * 4
-                for column in x..<end {
-                    for c in 0..<3 {
-                        total += abs(Double(dataA[row + column * 4 + c]) - Double(dataB[row + column * 4 + c]))
+        bitmapA.pixels.withUnsafeBufferPointer { pixelsA in
+            bitmapB.pixels.withUnsafeBufferPointer { pixelsB in
+                var x = 0
+                while x < width {
+                    let end = min(x + stripWidth, width)
+                    var total = 0
+                    for y in 0..<height {
+                        let row = y * width * 4
+                        for column in x..<end {
+                            let index = row + column * 4
+                            for c in 0..<3 {
+                                total += abs(Int(pixelsA[index + c]) - Int(pixelsB[index + c]))
+                            }
+                        }
                     }
+                    let average = Double(total) / Double((end - x) * height * 3 * 255)
+                    maximum = max(maximum, average)
+                    x = end
                 }
             }
-            let average = total / Double((end - x) * height * 3 * 255)
-            maximum = max(maximum, average)
-            x = end
         }
         return maximum
     }
 
-    /// Returns an image of the given items drawn onto the given image.
-    private nonisolated static func drawing(
-        _ items: [Item],
-        onto image: CGImage,
-        region: CGRect,
-        scale: CGFloat,
-        isActiveDisplay: Bool
-    ) -> CGImage? {
-        guard let (context, _) = bitmap(of: image) else {
+    /// Returns an image of the given image drawn onto another image, at the given
+    /// x coordinate, in pixels.
+    private nonisolated static func drawing(_ strip: CGImage, onto image: CGImage, atX x: CGFloat) -> CGImage? {
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
             return nil
         }
-        let height = CGFloat(image.height)
-        // Menu bars of inactive displays draw their items dimmed.
-        context.setAlpha(isActiveDisplay ? 1 : 0.5)
-        for item in items {
-            let x = (item.frame.minX - region.minX) * scale
-            let width = item.frame.width * scale
-            let itemHeight = min(CGFloat(item.image.height), height)
-            let rect = CGRect(x: x, y: (height - itemHeight) / 2, width: width, height: itemHeight)
-            context.draw(item.image, in: rect)
-        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.draw(strip, in: CGRect(x: x.rounded(), y: 0, width: CGFloat(strip.width), height: CGFloat(image.height)))
         return context.makeImage()
     }
 

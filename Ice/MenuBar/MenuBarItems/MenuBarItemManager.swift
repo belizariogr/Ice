@@ -119,14 +119,6 @@ final class MenuBarItemManager: ObservableObject {
     /// system. See ``HostedMenuBar`` for more information.
     private var hostedRememberedItems = [MenuBarSection.Name: [MenuBarItem]]()
 
-    /// The minimum x coordinate of the leftmost visible item at the time the
-    /// frames of each section's items were remembered.
-    private var hostedRememberedAnchorX = [MenuBarSection.Name: CGFloat]()
-
-    /// The frames of the items of each section, remembered while the menu bar
-    /// was not changing, used to predict where the items appear when shown.
-    private var hostedRememberedFrames = [MenuBarSection.Name: [MenuBarItemInfo: CGRect]]()
-
     /// The task that rehides the sections after an item was temporarily shown.
     private var hostedTempShowTask: Task<Void, Never>?
 
@@ -1606,27 +1598,22 @@ extension MenuBarItemManager {
             }
         }
 
-        let anchorX = cache[.visible].map { $0.frame.minX }.min()
-
-        // Only remember frames while the menu bar is settled, as the items are
-        // still moving right after a section is shown.
+        // Only remember how the items look while the menu bar is settled, as the
+        // items are still moving right after a section is shown, and not while
+        // Ice is surveying or arranging the items, which lays out its spacers.
         let isSettled = !menuBarManager.hostedCurtain.isCovering &&
+            !menuBarManager.isLayingOutSpacers &&
             (hiddenControlItem?.frame.width ?? 0) < 40
-
-        func rememberFrames(for section: MenuBarSection.Name) {
-            guard isSettled else {
-                return
-            }
-            hostedRememberedAnchorX[section] = anchorX
-            hostedRememberedFrames[section] = Dictionary(
-                cache[section].map { ($0.info, $0.frame) },
-                uniquingKeysWith: { first, _ in first }
-            )
-        }
 
         if isHiddenSectionLaidOut {
             hostedRememberedItems[.hidden] = cache[.hidden]
-            rememberFrames(for: .hidden)
+            if isSettled && !cache[.hidden].isEmpty {
+                await menuBarManager.hostedCurtain.rememberShownItems(
+                    trailingOwnItemCount: hostedTrailingOwnItemCount,
+                    includesAlwaysHiddenSection: isAlwaysHiddenSectionEnabled && isAlwaysHiddenSectionLaidOut,
+                    showsSectionDividers: appState.settingsManager.advancedSettingsManager.showSectionDividers
+                )
+            }
         } else {
             let remembered = rememberedItems(for: .hidden)
             seenInfos.formUnion(remembered.map { $0.info })
@@ -1636,7 +1623,6 @@ extension MenuBarItemManager {
         if isAlwaysHiddenSectionEnabled {
             if isAlwaysHiddenSectionLaidOut {
                 hostedRememberedItems[.alwaysHidden] = cache[.alwaysHidden]
-                rememberFrames(for: .alwaysHidden)
             } else {
                 cache[.alwaysHidden] = rememberedItems(for: .alwaysHidden) + cache[.alwaysHidden]
             }
@@ -2040,71 +2026,32 @@ extension MenuBarItemManager {
         isSectionHiddenAfterwards: Bool,
         with curtain: HostedMenuBarCurtain
     ) {
-        guard
-            let appState,
-            !revealedSections.isEmpty || !hiddenSections.isEmpty
-        else {
+        guard !revealedSections.isEmpty || !hiddenSections.isEmpty else {
             return
         }
+        let isShowing = !revealedSections.isEmpty
+        curtain.cover(
+            isShowing: isShowing,
+            trailingOwnItemCount: hostedTrailingOwnItemCount,
+            includesAlwaysHiddenSection: isShowing
+                ? revealedSections.contains(.alwaysHidden) || isHostedSectionShown(.alwaysHidden)
+                : hiddenSections.contains(.alwaysHidden) || isHostedSectionShown(.alwaysHidden),
+            isSectionHiddenAfterwards: isShowing ? isSectionHiddenAfterwards : true
+        )
+    }
 
-        let registry = HostedMenuBarRegistry.shared
-        let menuEndX: CGFloat? = nil
+    /// The number of Ice's items to the right of the hidden section's divider.
+    private var hostedTrailingOwnItemCount: Int {
+        appState?.menuBarManager.section(withName: .visible)?.controlItem.isAddedToMenuBar == true ? 1 : 0
+    }
 
-        // The leftmost visible item doesn't move when other sections are shown
-        // or hidden, so the expected locations are computed relative to it.
-        guard
-            let anchorInfo = itemCache[.visible].min(by: { $0.frame.minX < $1.frame.minX })?.info,
-            let anchorX = registry.record(for: anchorInfo).flatMap({ $0.isLaidOut ? $0.frame.minX : nil })
-        else {
-            return
+    /// Returns a Boolean value that indicates whether the given section is
+    /// enabled and its items are shown.
+    private func isHostedSectionShown(_ name: MenuBarSection.Name) -> Bool {
+        guard let section = appState?.menuBarManager.section(withName: name) else {
+            return false
         }
-
-        if !revealedSections.isEmpty {
-            var items = [HostedMenuBarCurtain.Item]()
-            for section in revealedSections {
-                guard let rememberedAnchorX = hostedRememberedAnchorX[section] else {
-                    continue
-                }
-                let offset = anchorX - rememberedAnchorX
-                let frames = hostedRememberedFrames[section, default: [:]]
-                for item in hostedRememberedItems[section, default: []] {
-                    guard
-                        let image = appState.imageCache.images[item.info],
-                        let frame = frames[item.info]
-                    else {
-                        continue
-                    }
-                    items.append(HostedMenuBarCurtain.Item(
-                        info: item.info,
-                        frame: frame.offsetBy(dx: offset, dy: 0),
-                        image: image
-                    ))
-                }
-            }
-            guard !items.isEmpty else {
-                return
-            }
-            curtain.cover(
-                .show(items),
-                anchorX: anchorX,
-                menuEndX: menuEndX,
-                isSectionHiddenAfterwards: isSectionHiddenAfterwards
-            )
-        } else {
-            let infos = Set(hiddenSections.flatMap { itemCache[$0] }.map { $0.info })
-            let frames = infos.compactMap { info in
-                registry.record(for: info).flatMap { $0.isLaidOut ? $0.frame : nil }
-            }
-            guard !frames.isEmpty else {
-                return
-            }
-            curtain.cover(
-                .hide(frames),
-                anchorX: anchorX,
-                menuEndX: menuEndX,
-                isSectionHiddenAfterwards: true
-            )
-        }
+        return section.isEnabled && section.controlItem.effectiveState == .showItems
     }
 
     /// Ends a temporary show of an item on systems where menu bar items are hosted

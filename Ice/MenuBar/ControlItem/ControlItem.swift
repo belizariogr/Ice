@@ -36,6 +36,11 @@ final class ControlItem {
                 10_000
             }
         }
+
+        /// The length of a spacer that is not needed, on systems where menu bar
+        /// items are hosted by the system. It is longer than half of any screen,
+        /// so the system doesn't lay it out.
+        static let removed: CGFloat = 10_000
     }
 
     /// The control item's hiding state (`@Published`).
@@ -840,6 +845,16 @@ extension ControlItem {
         }
     }
 
+    /// A Boolean value that indicates whether the spacers stay laid out while
+    /// the section is shown.
+    ///
+    /// Spacers are normally removed from the layout while their section is shown,
+    /// but Ice needs them while it is surveying or arranging the items, in order
+    /// to make sure that they are lined up next to their divider.
+    private var isSpacerLaidOutWhileShown: Bool {
+        appState?.menuBarManager.isLayingOutSpacers ?? false
+    }
+
     /// Updates the lengths of the spacers for the given hiding state.
     private func updateSpacer(for state: HidingState) {
         let length = HostedMenuBar.maximumItemLength
@@ -847,7 +862,8 @@ extension ControlItem {
             if state == .hideItems && isAddedToMenuBar {
                 constraint?.isActive = true
                 spacer.length = length
-            } else {
+            } else if isSpacerLaidOutWhileShown {
+                // Collapse the spacer, so that its position can be verified.
                 spacer.length = 0
                 constraint?.isActive = false
                 if let window = spacer.button?.window {
@@ -855,6 +871,13 @@ extension ControlItem {
                     size.width = 1
                     window.setContentSize(size)
                 }
+            } else {
+                // The system doesn't lay out an item that is wider than half of
+                // the screen, without affecting the other items. A collapsed item
+                // would still take up space on displays other than the active one,
+                // where the system adds its usual padding around each item.
+                constraint?.isActive = true
+                spacer.length = Self.Lengths.removed
             }
         }
     }

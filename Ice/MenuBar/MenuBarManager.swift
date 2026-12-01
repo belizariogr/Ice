@@ -498,6 +498,13 @@ extension MenuBarManager {
         forcedShowReasons.contains(reason)
     }
 
+    /// A Boolean value that indicates whether the sections are forced to be shown
+    /// in order to survey or arrange the items, which requires the spacers of
+    /// the section dividers to be laid out.
+    var isLayingOutSpacers: Bool {
+        forcedShowReasons.contains(.survey) || forcedShowReasons.contains(.arrangingItems)
+    }
+
     /// Claims the toggle of a section for a click on a control item.
     ///
     /// A click on a control item can also be handled as a click in an empty area
@@ -555,6 +562,7 @@ extension MenuBarManager {
             return
         }
         let wasForced = isForcingSectionsShown
+        let wasArranging = isLayingOutSpacers
         if shown {
             forcedShowReasons.insert(reason)
         } else {
@@ -562,6 +570,13 @@ extension MenuBarManager {
         }
         let isForced = isForcingSectionsShown
         guard wasForced != isForced else {
+            if wasArranging != isLayingOutSpacers {
+                // The spacers are laid out while Ice surveys or arranges the
+                // items (see ControlItem), which doesn't change the hiding state.
+                for section in sections {
+                    section.controlItem.reapplyLengths()
+                }
+            }
             return
         }
         lastForcedShowChangeDate = .now
@@ -595,6 +610,13 @@ extension MenuBarManager {
                     return
                 }
                 hostedCurtain.updateOverflowIndicatorCovers(isSectionHidden: isHostedSectionHidden)
+                // Keep the layouts of the displays current, so that a transition
+                // can be covered as soon as it starts.
+                if !hostedCurtain.isCovering {
+                    Task {
+                        await self.hostedCurtain.refreshLayouts()
+                    }
+                }
             }
             .store(in: &cancellables)
     }
